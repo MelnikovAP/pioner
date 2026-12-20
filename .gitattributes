@@ -1,0 +1,25 @@
+# Line endings: text files are stored and checked out with LF on every OS,
+# whatever core.autocrlf says. Without this, a Windows clone (Git for Windows
+# defaults to core.autocrlf=true) could show every LF file as modified.
+# Git auto-detects binary files; the known binary types are listed below too.
+* text=auto eol=lf
+
+# Windows batch files need CRLF on disk (cmd.exe misparses LF-only scripts).
+*.bat text eol=crlf
+
+# Binary data and assets (no line-ending conversion, no text diff).
+*.h5 binary
+*.png binary
+*.pdf binary
+*.docx binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pickle binary
+*.doctree binary
+*.inv binary
+
+# Read-only reference snapshot (see CLAUDE.md): keep its bytes exactly as
+# committed (many of its files are CRLF) -- never convert or renormalize it.
+pioner-IR-branch/** -text

@@ -168,6 +168,9 @@ Rules:
   root, etc.) and all code comments are written in English unless the user
   explicitly asks otherwise for a specific file. Chat replies follow the
   user's language; persisted artifacts do not.
+- LF line endings, enforced by `.gitattributes` on every OS (`*.bat` checked
+  out as CRLF; `pioner-IR-branch/` exempt, kept byte-exact). Don't commit CRLF
+  text files.
 - Hardcoded values left intentionally untouched per project convention:
   column name `Uref` (not `Uheater`) and heater channel literal `"ch1"`. Don't
   "clean these up" without an explicit ask. (The old `total_ms % 1000 == 0`
