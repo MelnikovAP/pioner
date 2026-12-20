@@ -256,7 +256,7 @@ gets normalised internally.
                   │ data/exp_data.h5           │ / SlowMode      │
                   └────────────────────────────┘                 │
                                                                  │
-                  GUI receives & plots DataFrame columns ────────┘
+                  GUI plots the run file (read back decimated) ──┘
 ```
 
 Buffer-side details:
@@ -313,7 +313,14 @@ These hold across the back-end; breaking one usually produces numbers that
   `{Default, Fast, Slow, Iso}` (default 2 kHz monitor, fast 20 kHz, slow/iso
   2 kHz); a bare int still works (same rate for all). Arming a mode applies its
   rate; the GUI's single rate field shows the selected mode's rate and an
-  **Apply** press confirms it (arming is blocked until then). Odd,
+  **Apply** press confirms it (arming is blocked until then), applies it to the
+  back-end and saves it to `settings.json`; **Reset** reverts an unapplied edit
+  to the saved rate. A run or hold
+  always plays at the rate its program was **armed** with
+  (`LocalDeviceController._restore_armed_rate`): the AO profile length is
+  computed for that rate, so e.g. a repeat fast run switches back to 20 kHz
+  after the previous run restored the monitor rate (replaying it at 2 kHz would
+  time-scale the whole program). Odd,
   sub-Nyquist (`rate <= 2*f_mod`), or over-budget rates are rejected: the
   USB-2637 hardware-paced ceiling of 1,000 kS/s is **aggregate across all
   scanned channels** (one muxed ADC; User's Guide ch. 4, specs/USB-2637.pdf
@@ -335,12 +342,17 @@ These hold across the back-end; breaking one usually produces numbers that
   (`zero_ao`; `finite_scan` and the streaming run zero AO on a cancel, an
   operator Stop or an exception) so it is never left latched (the DAC holds its
   last sample). A fast/slow run that reaches its programmed end deliberately
-  keeps the final sample on the DAC -- the ramp table owns the terminal value.
+  keeps the final sample on the DAC at the back-end level -- the ramp table owns
+  the terminal value; the **GUI** then drives 0 V right after the run unless
+  **"hold final value"** is ticked (the heater indicator then shows
+  `FINAL VALUE` until Off / disconnect). The GUI also drives 0 V on connect, so
+  a DAC left latched by a crashed session is not reported as `OFF`.
   An **iso run always ends at 0 V**, its programmed end included: an iso
   program's terminal value *is* the hold setpoint, so keeping it would leave the
   chip powered after a run the operator considers finished. The open-ended hold
-  is the separate `start_iso_hold` path, ended by Off / `stop_run` (which
-  zeroes too).
+  is the separate `start_iso_hold` path, ended by Off (`heater_off`: stops the
+  AO scan, AC modulation included, and drives every AO channel to 0 V) or
+  `stop_run` (which zeroes too).
 * **`Thtr` is NaN at idle** (heater current ~ 0) rather than a divide-by-zero
   sentinel; `Uref` is tiled to the AI length for CONTINUOUS / iso.
 * **Start order is AI then AO** so the AO leading edge is not missed (without a
@@ -473,9 +485,42 @@ numbered per-test index.
   modulation in the backend), iso uses the Set/Off controls. The GUI talks
   to the instrument through a `DeviceController` (`arm(mode_name, ...)` /
   `run()`), not the legacy `arm_fast_heat` Tango command. **Iso "Set" holds
-  the setpoint indefinitely** (non-blocking; `start_iso_hold`) until "Off",
-  or — with a duration in the iso panel — runs a timed program that
-  auto-returns the heater to 0 V after N seconds. Iso and slow stream live
+  the setpoint indefinitely** (non-blocking; `start_iso_hold`) until "Off"
+  (which drives every AO channel to a true 0 V via `heater_off`, stopping the
+  AC modulation too), or — with a duration in the iso panel — runs a timed program that
+  auto-returns the heater to 0 V after N seconds. Only an **empty** duration
+  means an endless hold; `0`, negative, sub-millisecond or non-numeric values
+  are rejected. A **Heater** indicator in the
+  System box always shows the drive state (`OFF` / `RUN` / `HOLD` /
+  `FINAL VALUE`, red while powered; `UNCONFIRMED`, also red, after any
+  heater-off -- connect, Off, HEATER OFF, end of run -- that could not confirm
+  0 V on every AO channel, never a false `OFF`; the legacy Tango backend can
+  only stop the device-side run, so it always reports unconfirmed), and the
+  **HEATER OFF** button below it
+  (enabled whenever connected, in every mode) aborts any run or hold and drives
+  every AO channel to 0 V. While an eternal hold is active the mode combo, Arm
+  and Start are locked (end the hold first). **Closing the window** stops
+  everything first -- aborts any run / hold, drives AO to 0 V and releases the
+  DAQ -- and asks for confirmation (default Cancel) while the heater is under
+  program control. **ON** (and the backend checkbox) is disabled while
+  connected -- a second connect would orphan the live controller -- and a
+  connect whose setup fails releases the half-open device. **Start** is
+  enabled only after a successful **Arm** in the currently selected mode, and
+  any change of mode, program, sample rate or calibration (or an iso Set)
+  discards the armed program -- Start always runs exactly what the editor
+  shows (`controller.run()` itself would replay whatever was armed last).
+  While a run or an eternal hold is active the **Experiment** box (data path,
+  calibration, sample rate, modulation), Arm and the settings Load / Reset are
+  locked -- also when reached through the calibration / settings dialogs; a
+  hold still allows re-Set and R-corr auto-zero. **Run outcomes are always
+  reported**: a failed run pops the back-end error together with the heater
+  state, an aborted run says it saved partial data and where, a run that did
+  not start says so, and every run's result file is named in the status bar
+  (full path in its tooltip). The **Modulation** block's Apply validates on the
+  back-end first (finite, >= 0, lock-in Nyquist for every mode rate, `offset +
+  amplitude` within `safe_voltage`), then applies it to the running back-end
+  (`DeviceController.set_modulation`), saves it to `settings.json` and discards
+  any armed program; connect pushes the GUI's modulation too. Iso and slow stream live
   against the persistent ring buffer (off-ring, no pause); only fast still
   pauses the live stream for its sub-second run (off-ring for fast is blocked
   on real-hardware sample-alignment validation, see `docs/live-streaming.md`).
@@ -509,6 +554,31 @@ docs/      reference library + Sphinx site (docs/source/)
 postmortem/  resolved-incident write-ups (indexed by ERRORS.md)
 ```
 
+**Front-end config.** The GUI reads `settings/ui_settings.json` from the
+working directory if present, else the bundled
+`src/pioner/settings/default_ui_settings.json` (parsed by
+`shared/settings.UISettings`; absent keys fall back to built-in defaults).
+Besides the scope/plot layout (`Plot`, `Sliders`), it holds the GUI's
+operational values, each validated (an invalid value logs a warning and uses
+the default):
+
+* `Run.StopJoinTimeoutSeconds` (default 3) -- how long Disconnect / window
+  close wait for an aborted run to finish before the backend is torn down.
+* `Data.FileNameTemplate` (default `pioner_{timestamp}_{mode}.h5`; must be a
+  plain `.h5` name using `{timestamp}` -- required -- and optionally `{mode}`)
+  and `Data.TimestampFormat` (default `%Y-%m-%d_%H-%M-%S`; no path
+  separators) -- the per-run result file name (see "Data files").
+* `Results.MaxPlotPoints` (default 5000) -- how many points the Result tab
+  reads back (decimated) from a run file.
+* `Ring.MaxSeconds` (default 4) -- depth of the live AI ring the GUI's
+  back-end is built with (`LocalDeviceController(ring_max_seconds=...)`); it
+  bounds the scope history and the disk recorder's drain slack.
+
+Deliberately **not** in this file: the auxiliary AO drive levels a ramp
+program carries (ch0 0.1 V bias, ch2 2.5 V trigger gate, `mainWindow.
+_arm_with_tables`) -- hardware drive values without documented safe bounds
+stay in code rather than in an operator-editable file.
+
 The back-end is deliberately instrument-agnostic where it can be: the DAQ
 device handling, the mock backend, channel/range/sample-rate configuration,
 and the acquisition/streaming layer do not depend on any nanocalorimeter
@@ -519,21 +589,31 @@ boundary and migration plan.
 
 ## 11. Data files
 
-`data/` holds HDF5 working files written by runs (not reference fixtures):
+**GUI runs** write one new file per run into the chosen **Data path**
+(`DataPath` in `settings.json`; the field is read-only, set with the browse
+button): `pioner_<timestamp>_<mode>.h5` by default (front-end config
+`Data.FileNameTemplate` / `Data.TimestampFormat`), plus a `<name>_raw.h5`
+sibling for streaming (slow / timed-iso) runs. A run **never overwrites** an
+earlier result: a name collision gets a `_1`, `_2`, ... suffix. An unusable
+data folder blocks Start with an error. `DeviceController.run(cal_path)`
+returns a `RunResult` (file paths + summary, **not** an in-RAM frame); the GUI
+reads the file back **decimated** for the plot (`modes.read_calibrated_h5`), so
+a long run never loads wholly into memory.
 
-* `data/exp_data.h5` — last experiment result in **engineering units (T)**
-  (fast/slow/iso); the GUI/Tango download path and the legacy facades write here.
-  `DeviceController.run()` returns a `RunResult` (file paths + summary, **not** an
-  in-RAM frame); the GUI reads this file back **decimated** for the plot
-  (`modes.read_calibrated_h5`), so a long run never loads wholly into memory.
-* `data/exp_data_raw.h5` — **raw AI (U, ADC volts)** streamed straight to disk by
-  the `DiskRecorder` during a slow off-ring run, then calibrated into
-  `exp_data.h5` by `modes.finalize_raw_to_h5` (chunked, flat memory). Kept for
-  re-calibration.
+`data/` additionally holds HDF5 working files written by non-GUI callers (not
+reference fixtures):
+
+* `data/exp_data.h5` — the result in **engineering units (T)** when
+  `run()` is called **without** a path (scripts, tests, the Tango download path,
+  the legacy facades): overwritten by every such run.
+* `data/exp_data_raw.h5` — its **raw AI (U, ADC volts)** sibling, streamed
+  straight to disk by the `DiskRecorder` during a slow / timed-iso off-ring
+  run, then calibrated by `modes.finalize_raw_to_h5` (chunked, flat memory).
+  Kept for re-calibration.
 * `data/raw_data.h5` (+ `data/raw_data/`) — raw AI buffer dumps from the
   acquisition layer.
 
-These are runtime artefacts; a run overwrites `exp_data.h5` (and
+These are runtime artefacts; a path-less `run()` overwrites `exp_data.h5` (and
 `exp_data_raw.h5`), so restore them from git if you clobbered a reference scan.
 
 ## 12. Documentation map

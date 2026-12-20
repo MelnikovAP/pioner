@@ -623,24 +623,33 @@ class ExperimentManager:
         if self._ao_handler is not None:
             self._ao_handler.stop()
 
-    def zero_ao(self) -> None:
+    def zero_ao(self) -> bool:
         """Drive every configured AO channel to 0 V (best-effort safety net).
 
-        Called on disconnect / abort so the heater is not left latched at its
-        last commanded value. A bare ``stop_ao`` only halts the scan; the MCC
-        DAC then holds its last sample until reset, which on a real chip means
-        the heater stays powered after the operator pressed Off / disconnected.
-        ``set_voltage`` stops any running scan first, so this also tears down a
-        CONTINUOUS modulation drive. Errors are swallowed -- this runs on the
-        teardown path and must not mask the original shutdown.
+        Called on disconnect / abort / heater-off so the heater is not left
+        latched at its last commanded value. A bare ``stop_ao`` only halts the
+        scan; the MCC DAC then holds its last sample until reset, which on a
+        real chip means the heater stays powered after the operator pressed
+        Off / disconnected. ``set_voltage`` stops any running scan first, so
+        this also tears down a CONTINUOUS modulation drive.
+
+        Every channel is attempted independently: a failure on one channel
+        (e.g. ch0) must not skip the heater channel behind it. Errors are
+        logged and swallowed -- this runs on the teardown path and must not
+        mask the original shutdown -- but reported through the return value.
+
+        Returns ``True`` only if every channel was driven to 0 V.
         """
-        try:
-            for ch in range(
-                self._ao_params.low_channel, self._ao_params.high_channel + 1
-            ):
+        all_ok = True
+        for ch in range(
+            self._ao_params.low_channel, self._ao_params.high_channel + 1
+        ):
+            try:
                 self.ao_set(ch, 0.0)
-        except Exception:
-            logger.exception("Failed to drive AO to 0 V on shutdown")
+            except Exception:
+                all_ok = False
+                logger.exception("Failed to drive AO ch%d to 0 V", ch)
+        return all_ok
 
     # ------------------------------------------------------------------
     # Internal: finite AI collection (no point loss)

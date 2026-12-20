@@ -24,6 +24,8 @@ RUN_FINISHED = "run_finished"
 STOP = "stop"
 ISO_SET = "iso_set"
 ISO_OFF = "iso_off"
+# Always-visible HEATER OFF button (any mode): abort run / end hold at 0 V.
+HEATER_OFF = "heater_off"
 CHIP_CHECK = "chip_check"
 HEATER_CHECK = "heater_check"
 RHCORR = "rhcorr"

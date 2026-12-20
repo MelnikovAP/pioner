@@ -15,7 +15,12 @@ need the physical board.
 > **Heater safety.** "Off", the system disconnect button, and an iso-hold abort
 > all drive the heater AO to 0 V (`ExperimentManager.zero_ao`), so a clean stop
 > leaves the chip cold -- a scan-stop alone would latch the last setpoint on the
-> DAC. This does NOT cover a GUI/process crash, so keep bring-up attended.
+> DAC. The GUI also drives 0 V on connect and after every run unless "hold
+> final value" is ticked; the **Heater** indicator (System box) shows whether
+> the heater is powered, and the **HEATER OFF** button under it works in every
+> mode. Closing the window aborts any run/hold and zeroes AO before exiting
+> (with a confirmation while the heater is busy). This does NOT cover a
+> GUI/process crash, so keep bring-up attended.
 
 ## Required configuration (verified on mock, 2026-06-03)
 
@@ -104,7 +109,10 @@ on the USB-2637 layout. Confirm before bring-up:
   (`mock-verification.md`), watching the log for the new
   `AI finite scan complete: N / M samples per channel` line (workstream B3) --
   `N == M` means no short frame.
-- Restore `data/exp_data.h5` afterwards if a run clobbered a reference scan.
+- GUI runs write a new timestamped file per run into the chosen data path and
+  never overwrite; only a path-less `controller.run()` (scripts / tests) writes
+  `data/exp_data.h5` -- restore it afterwards if such a run clobbered a
+  reference scan.
 
 ## Slow off-ring soak (P1-17 step 4d) -- real hardware only
 

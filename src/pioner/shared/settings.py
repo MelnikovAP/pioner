@@ -12,8 +12,11 @@ schema:
 
 import json
 import logging
+import math
 import os
+import string
 from dataclasses import dataclass
+from datetime import datetime
 
 # DAQ parameter classes are needed only by ``BackSettings``. Importing them
 # requires (mock) ``uldaq``, so we tolerate failures silently and re-raise
@@ -708,6 +711,22 @@ class FrontSettings:
             out[CHIP_PRESENCE_FIELD] = chip_presence_raw
         return out
 
+    def set_mode_sample_rate(self, mode: str, rate: int) -> None:
+        """Record a per-mode sample rate (the GUI rate Apply) so a save keeps it.
+
+        Updates the per-mode map and rewrites ``Scan.SampleRate`` as the
+        capitalized map (``Default`` / ``Fast`` / ``Slow`` / ``Iso``), the
+        on-disk convention -- a bare-int file becomes a map.
+        """
+        key = (mode or "").strip().lower()
+        if key not in ("default",) + SAMPLE_RATE_MODE_KEYS:
+            raise ValueError(f"unknown sample-rate mode {mode!r}")
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+            raise ValueError(f"sample rate must be a positive int, got {rate!r}")
+        self.sample_rate_by_mode[key] = rate
+        self.sample_rate = self.sample_rate_by_mode["default"]
+        self.sample_rate_raw = {k.capitalize(): v for k, v in self.sample_rate_by_mode.items()}
+
     def check_invalid_fields(self):
         """Raises ValueError if at least one required field is missing in the settings."""
         if self._invalid_fields:
@@ -758,6 +777,16 @@ class UISettings:
         "x_shift_max": 4.0,
         "y_span_min": 0.001,
         "y_span_max": 0.1,
+        # "Run" block: how long Disconnect / window close wait for an aborted
+        # run to finish before tearing the backend down (s).
+        "run_stop_join_timeout_s": 3.0,
+        # "Data" block: per-run result file name inside the chosen data folder
+        # (never overwritten -- a collision gets a _1, _2, ... suffix).
+        "data_file_template": "pioner_{timestamp}_{mode}.h5",
+        "data_timestamp_format": "%Y-%m-%d_%H-%M-%S",
+        # "Results" block: max points the Result tab reads back (decimated)
+        # from a run file -- a multi-hour record never loads whole.
+        "result_max_plot_points": 5000,
     }
 
     def __init__(self, path: str = DEFAULT_UI_SETTINGS_FILE_REL_PATH):
@@ -794,7 +823,9 @@ class UISettings:
             plot.get("ChannelEnabled"), self._DEFAULTS["channel_enabled"], bool,
         )
 
-        self.ring_max_seconds = float(ring.get("MaxSeconds", self._DEFAULTS["ring_max_seconds"]))
+        # Depth of the live AI ring the GUI's backend is built with (s).
+        self.ring_max_seconds = self._positive_float(
+            ring.get("MaxSeconds"), self._DEFAULTS["ring_max_seconds"], "Ring.MaxSeconds")
         self.demod_window_periods = int(demod.get("WindowPeriods", self._DEFAULTS["demod_window_periods"]))
 
         self.demo_duration_seconds = float(demo.get("DurationSeconds", self._DEFAULTS["demo_duration_seconds"]))
@@ -807,6 +838,109 @@ class UISettings:
         self.x_shift_max = float(sliders.get("XShiftMaxSeconds", self._DEFAULTS["x_shift_max"]))
         self.y_span_min = float(sliders.get("YSpanMinV", self._DEFAULTS["y_span_min"]))
         self.y_span_max = float(sliders.get("YSpanMaxV", self._DEFAULTS["y_span_max"]))
+
+        run = data.get("Run", {})
+        self.run_stop_join_timeout_s = self._positive_float(
+            run.get("StopJoinTimeoutSeconds"),
+            self._DEFAULTS["run_stop_join_timeout_s"],
+            "Run.StopJoinTimeoutSeconds",
+        )
+
+        data_files = data.get("Data", {})
+        self.data_file_template = self._file_template(data_files.get("FileNameTemplate"))
+        self.data_timestamp_format = self._timestamp_format(data_files.get("TimestampFormat"))
+
+        results = data.get("Results", {})
+        self.result_max_plot_points = self._positive_int(
+            results.get("MaxPlotPoints"),
+            self._DEFAULTS["result_max_plot_points"],
+            "Results.MaxPlotPoints",
+        )
+
+    @staticmethod
+    def _positive_int(raw, default: int, name: str) -> int:
+        """``raw`` as an integer > 0; ``default`` if absent or invalid (logged)."""
+        if raw is None:
+            return default
+        ok = not isinstance(raw, bool)
+        value = 0
+        if ok:
+            try:
+                value = int(raw)
+                ok = float(raw) == value and value > 0
+            except (TypeError, ValueError, OverflowError):
+                ok = False
+        if not ok:
+            logging.getLogger(__name__).warning(
+                "UISettings: invalid %s=%r; using default %r", name, raw, default)
+            return default
+        return value
+
+    @classmethod
+    def _file_template(cls, raw) -> str:
+        """Validated per-run file-name template; the default if absent/invalid.
+
+        Must be a plain ``.h5`` file name (no path separators) using only the
+        ``{timestamp}`` (required -- it keeps names unique) and ``{mode}``
+        fields.
+        """
+        default = cls._DEFAULTS["data_file_template"]
+        if raw is None:
+            return default
+        ok = (isinstance(raw, str) and raw.lower().endswith(".h5")
+              and "/" not in raw and "\\" not in raw)
+        if ok:
+            try:
+                fields = {f for _, f, _, _ in string.Formatter().parse(raw) if f is not None}
+                ok = "timestamp" in fields and fields <= {"timestamp", "mode"}
+                raw.format(timestamp="t", mode="m")
+            except (ValueError, KeyError, IndexError):
+                ok = False
+        if not ok:
+            logging.getLogger(__name__).warning(
+                "UISettings: invalid Data.FileNameTemplate=%r; using default %r", raw, default)
+            return default
+        return raw
+
+    @classmethod
+    def _timestamp_format(cls, raw) -> str:
+        """Validated ``strftime`` format for the run timestamp; the default if
+        absent/invalid (must render without path separators)."""
+        default = cls._DEFAULTS["data_timestamp_format"]
+        if raw is None:
+            return default
+        ok = isinstance(raw, str) and bool(raw)
+        if ok:
+            try:
+                sample = datetime(2000, 1, 2, 3, 4, 5).strftime(raw)
+                ok = bool(sample) and "/" not in sample and "\\" not in sample
+            except (ValueError, TypeError):
+                ok = False
+        if not ok:
+            logging.getLogger(__name__).warning(
+                "UISettings: invalid Data.TimestampFormat=%r; using default %r", raw, default)
+            return default
+        return raw
+
+    @staticmethod
+    def _positive_float(raw, default: float, name: str) -> float:
+        """``raw`` as a finite float > 0; ``default`` if absent or invalid.
+
+        Invalid values are logged and replaced rather than raised, so a typo in
+        the operator-edited file never stops the GUI from starting.
+        """
+        if raw is None:
+            return default
+        try:
+            # bool is an int subclass: reject a JSON true/false explicitly.
+            value = float("nan") if isinstance(raw, bool) else float(raw)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not math.isfinite(value) or value <= 0:
+            logging.getLogger(__name__).warning(
+                "UISettings: invalid %s=%r; using default %r", name, raw, default)
+            return default
+        return value
 
     @staticmethod
     def _coerce_int_dict(raw, default: dict, value_cast):

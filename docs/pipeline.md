@@ -508,32 +508,44 @@ operator can edit programs, plot existing HDF5 files, and save settings).
 
 What the GUI currently exposes:
 
-* **Connection panel** — `set_connection` / `disconnect` Tango calls; data
-  path and calibration path inputs (`select_data_path`,
+* **Connection panel** — `set_connection` / `disconnect` Tango calls (ON is
+  refused / disabled while connected; a connect whose setup fails is
+  disconnected again instead of orphaned); data
+  path (read-only field; every GUI run writes a new
+  `<DataPath>/pioner_<timestamp>_<mode>.h5` via `mainWindow._next_data_path`,
+  never overwriting) and calibration path inputs (`select_data_path`,
   `select_calibration_file`). New paths are stored as `./`-relative when
   they live under `cwd` so `settings.json` stays portable across machines
   (`mainWindow._relative_if_under_cwd`).
 * **Calibration panel** — view (`calibWindow`), apply (`apply_calib` →
   `device.load_calibration` + `device.apply_calibration`), reset to default
-  (`apply_default_calib`).
-* **Sample-rate panel** — Apply / Reset buttons drive
-  `device.set_sample_scan_rate(int)` and `device.reset_sample_scan_rate`.
-  Note the back-end now rejects non-even or out-of-range integers, so an
-  invalid GUI value will surface as a Tango exception.
+  (`apply_default_calib`). This panel and the sample-rate / modulation / data
+  path controls are locked while a run or an eternal hold is active
+  (`mainWindow._refuse_while_busy` backs the disabled buttons for dialog and
+  programmatic paths).
+* **Sample-rate panel** — Apply sets the selected mode's rate on the back-end
+  (`controller.override_mode_rate`, which rejects odd, sub-Nyquist or
+  over-budget rates) and saves it to `settings.json` (`FrontSettings.
+  set_mode_sample_rate`); Reset reverts an unapplied edit to the saved rate
+  (also on the back-end).
 * **Modulation params editor** (`apply_modulation_params` /
   `reset_modulation_params`) — three line edits for `Frequency` (Hz),
-  `Amplitude` (V), `Offset` (V). The Apply button writes back into the
-  in-memory `FrontSettings` (which `closeEvent → save_settings_to_file`
-  persists into `settings.json`); there is **no** Tango command to push
-  the values to the running back-end at the moment, so changes only take
-  effect after a re-launch / re-`set_connection`. Units in the UI are now
-  V (the historical "mA" labels were a leftover misprint, fixed in
-  `mainWindowUi.py`).
+  `Amplitude` (V), `Offset` (V). Apply validates and applies the values on
+  the running local back-end first (`DeviceController.set_modulation`:
+  finite, >= 0, lock-in Nyquist for every mode rate, peak within
+  `safe_voltage`; all-or-nothing), then updates `FrontSettings`, saves
+  `settings.json` and discards any armed program. The legacy Tango backend has
+  no such command (`NotImplementedError` -> error pop-up). Reset restores the
+  fields from the applied values. Units in the UI are V (the historical "mA"
+  labels were a leftover misprint, fixed in `mainWindowUi.py`).
 * **Fast-mode profile editor** (`fh_arm` / `fh_run`) — a `time × value`
   table; `experimentTimeComboBox` selects ms/s, `experimentTempComboBox`
   selects Temperature (°C, sent as `temp`) or Voltage (V, sent as `volt`).
   `fh_arm` rejects an empty / all-zero program with an `ErrorWindow`
-  (instead of silently sending a degenerate profile). The compiled
+  (instead of silently sending a degenerate profile). `fh_run` (Start) runs
+  only while the program armed from the editor belongs to the selected mode
+  (`mainWindow._armed_mode`); a mode change, any program edit, a rate or
+  calibration change, or an iso Set discards it. The compiled
   `time_temp_volt_tables` includes `ch0=0.1 V` (shunt-bias), `ch1=heater`
   (DC ramp from the table), `ch2=2.5 V trigger gate dropping to 0 at the
   end`. `fh_run` triggers `device.run_fast_heat`, downloads
@@ -541,12 +553,25 @@ What the GUI currently exposes:
   and plots `temp` via silx.
 * **Iso "Set / Off" pair** — `set_temp_volt` arms iso on `HEATER_AO`
   (`pioner.shared.channels.HEATER_AO = "ch1"`) with the chosen unit and
-  runs it; `unset_temp_volt` arms with `volt=0` and runs again. Both calls
-  guard against `device is None` and pop an `ErrorWindow` instead of
-  crashing.
+  runs it; `unset_temp_volt` calls `controller.heater_off()` (`zero_ao`: stops
+  the AO scan, AC modulation included, and drives every AO channel to 0 V), or
+  `stop_run()` while a timed iso run is in flight. It no longer re-arms a
+  `volt=0` iso setpoint (with modulation configured that kept a clipped
+  half-sine on the heater). Both calls guard against a missing backend and pop
+  an `ErrorWindow` instead of crashing. The System box adds an always-visible
+  **HEATER OFF** button (same action, any mode) and a **Heater** state
+  indicator (`UNCONFIRMED` instead of `OFF` whenever `heater_off()` returned
+  False; the base / Tango fallback always does -- it can only issue the
+  device-side `stop_run`); `mainWindow._update_controls` derives every launch/stop button's
+  enable state from the session (run in flight / eternal hold lock the mode
+  combo, Arm and Start).
 * **Result viewer** (`resultsDataWidget`) — silx multi-curve plot built
-  from the downloaded `exp_data.h5` (`/data/...` group keys map 1:1 to
-  curves; `temp` is visible by default, others toggled).
+  from the run's result file, read back decimated to `Results.MaxPlotPoints`
+  (`/data/...` group keys map 1:1 to curves; `temp` is visible by default,
+  others toggled). `mainWindow._on_run_finished` reports every outcome: a
+  failure (error pop-up with the back-end message and the heater state), an
+  abort (partial data + path), a run that did not start, and the saved file in
+  the status bar.
 
 **Slow mode is NOT yet exposed in the GUI**: the user can only run fast or
 iso. Wiring slow mode requires a `select_mode("slow")` button and the
@@ -555,7 +580,9 @@ existing profile editor (see §8 item 3). The Tango layer is ready.
 Settings paths (`CalibrationPath`, `DataPath`, `SampleRate`,
 `Modulation`, `Tango/HttpHost`) are read by `FrontSettings` only — the
 back-end ignores them (see `BackSettings` docstring). On `closeEvent`
-the GUI writes everything back to `./settings/settings.json`.
+the GUI first stops everything (`disconnect`: abort run / end hold, AO to
+0 V, release the DAQ; confirmation while the heater is busy), then writes
+everything back to `./settings/settings.json`.
 
 ---
 

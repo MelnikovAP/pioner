@@ -4,8 +4,10 @@ Mode selection (``modeComboBox``: Fast / Slow / Iso) drives the unified
 ``DeviceController.arm(mode_name, programs_json)`` / ``run`` pair. Fast and
 slow share the ramp-table editor (``fh_arm`` / ``fh_run``); slow layers AC
 modulation on top in the backend, configured from the Modulation block
-(Frequency / Amplitude / Offset) which feeds ``BackSettings.modulation`` and
-:class:`pioner.back.modes.SlowMode`. Iso uses the Set/Off controls
+(Frequency / Amplitude / Offset), whose Apply pushes it into the running
+backend (``DeviceController.set_modulation`` -> ``BackSettings.modulation``,
+read by :class:`pioner.back.modes.SlowMode` at arm) and persists it to
+``settings.json``. Iso uses the Set/Off controls
 (``set_temp_volt`` / ``unset_temp_volt``) for static set-and-hold; the
 backend streams it live against the persistent ring buffer.
 
@@ -15,9 +17,11 @@ today is the separate ``calibWindow`` file-apply flow, not a run mode.
 
 import json
 import logging
+import math
 import os
 import shutil
 import threading
+from datetime import datetime
 from typing import Any, Optional
 
 import numpy as np
@@ -52,23 +56,55 @@ class _RunWorker(qt.QObject):
 
     ``run()`` can block for the whole experiment (slow / finite-iso last minutes
     to hours); doing it on a worker keeps the GUI responsive and lets Stop fire
-    mid-run. The ``finished`` signal carries the ``RunResult`` (or ``None``) back
-    to the main thread (queued connection), where the result is plotted.
+    mid-run. The ``finished`` signal carries an outcome dict back to the main
+    thread (queued connection):
+
+    * ``result`` -- the ``RunResult`` (or ``None``);
+    * ``error`` -- ``"Type: message"`` if ``run()`` raised, else ``None``;
+    * ``held_final`` -- True if the program's final value was deliberately left
+      on the DAC ("hold final value" ticked and the run completed);
+    * ``heater_zeroed`` -- result of the end-of-run ``heater_off()`` (True /
+      False), ``None`` when the final value is held;
+    * ``worker`` -- this worker, so the GUI can ignore a stale outcome (a run
+      that ``disconnect()`` stopped waiting for).
     """
 
     finished = qt.Signal(object)
 
-    def __init__(self, controller):
+    def __init__(self, controller, cal_path: Optional[str] = None,
+                 hold_final_value: bool = False):
         super().__init__()
         self._controller = controller
+        self._cal_path = cal_path  # per-run result file (None: legacy fixed path)
+        self._hold_final_value = bool(hold_final_value)
 
     def run(self):
-        result = None
+        outcome = {"worker": self, "result": None, "error": None,
+                   "held_final": False, "heater_zeroed": None}
+        completed = False
         try:
-            result = self._controller.run()
-        except Exception:
+            outcome["result"] = self._controller.run(self._cal_path)
+            completed = True
+        except Exception as exc:
             logger.exception("Experiment run failed on the worker thread")
-        self.finished.emit(result)
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            # A completed fast/slow ramp leaves its final sample on the DAC (the
+            # back-end lets the ramp table own the terminal value). Unless the
+            # operator ticked "hold final value", end at 0 V -- here on the
+            # worker, right after run() returns, so the heater never waits on
+            # the GUI event loop. Failed / aborted runs end at 0 V regardless.
+            result = outcome["result"]
+            aborted = bool(getattr(result, "aborted", False))
+            if completed and result is not None and not aborted and self._hold_final_value:
+                outcome["held_final"] = True
+            else:
+                try:
+                    outcome["heater_zeroed"] = bool(self._controller.heater_off())
+                except Exception:
+                    logger.exception("End-of-run heater off failed")
+                    outcome["heater_zeroed"] = False
+        self.finished.emit(outcome)
 
 
 def _relative_if_under_cwd(path: str) -> str:
@@ -108,13 +144,31 @@ class mainWindow(mainWindowUi):
         # into an unconfirmed state; the experiment-launch buttons stay disabled
         # until the operator presses Apply (or Reset) to confirm it.
         self._rate_confirmed: bool = True
+        # Mode of the ramp program last armed successfully from the editor, or
+        # None. Start runs only while this equals the selected mode; anything
+        # that changes what would run (mode, program edit, rate, calibration,
+        # an iso Set) discards it, so Start always runs what the editor shows.
+        self._armed_mode: Optional[str] = None
         # Background experiment run (P1-17 step 7): fast/slow/iso runs execute on
         # a worker thread so the GUI stays responsive (and Stop works) for the
         # whole duration instead of freezing inside a blocking run().
         self._run_thread: Optional[Any] = None
         self._run_worker: Optional[Any] = None
+        # True after a completed fast/slow run whose final program value was
+        # deliberately left on the DAC ("hold final value" ticked): the heater
+        # is still powered until Off / HEATER OFF / disconnect.
+        self._final_value_held: bool = False
+        # True after a heater_off() (connect / Off / HEATER OFF / end of run)
+        # could not confirm 0 V: the indicator must not claim OFF then.
+        self._zero_unconfirmed: bool = False
+        # Set once closeEvent has stopped everything and saved the settings, so
+        # a re-entrant close (the close-all loop) does not repeat the shutdown.
+        self._shut_down: bool = False
         # Lightweight per-session action tally; summary logged on close (P1-40).
         self._stats = SessionStats()
+        # Front-end config (ui_settings.json). Loaded before preload_settings,
+        # whose disconnect() already reads it (run-stop join timeout).
+        self._ui_settings = UISettings(self._pick_ui_settings_path())
         self.preload_settings()
 
         self.sysOnButton.clicked.connect(self.sysOnButtonPressed)
@@ -124,6 +178,7 @@ class mainWindow(mainWindowUi):
         self.checkChipButton.clicked.connect(self.check_chip)
         self.rhcorrButton.clicked.connect(self.rhcorr_autozero)
         self.checkHeaterButton.clicked.connect(self.check_heater)
+        self.heaterOffButton.clicked.connect(self.heater_off_pressed)
 
         self.calibPathButton.clicked.connect(self.select_calibration_file)
         self.calibViewButton.clicked.connect(self.view_calibraton_info)
@@ -147,10 +202,27 @@ class mainWindow(mainWindowUi):
         self.modeComboBox.currentIndexChanged.connect(self._on_mode_changed)
         self._on_mode_changed()  # apply initial visibility (Fast + segment editor)
 
+        # Any edit of the program -- or of how it is interpreted -- discards
+        # the armed program, so Start can only run what the editor shows.
+        # (Bound method, not lambdas: PyQt holds a lambda strongly through the
+        # C++ side, and one capturing ``self`` would make the window immortal.)
+        self.experimentTable.itemChanged.connect(self._on_program_edited)
+        self.segmentTable.itemChanged.connect(self._on_program_edited)
+        for row in range(self.segmentTable.rowCount()):
+            combo = self.segmentTable.cellWidget(row, 0)
+            if isinstance(combo, qt.QComboBox):
+                combo.currentIndexChanged.connect(self._on_program_edited)
+        self.segStartTempInput.textChanged.connect(self._on_program_edited)
+        self.experimentTimeComboBox.currentIndexChanged.connect(self._on_program_edited)
+        self.experimentTempComboBox.currentIndexChanged.connect(self._on_program_edited)
+
 # for debugging
         self.terror0Button.clicked.connect(self.print_debug)
 
         self._init_live_stream()
+        # Derive the initial enable state from the session state (also covers
+        # a start where the settings failed to load and disconnect() never ran).
+        self._update_controls()
 
     # ===================================
     # Live streaming (Signals tab)
@@ -166,8 +238,8 @@ class mainWindow(mainWindowUi):
 
         Layout is left to mainWindowUi; we only append a compact scope
         control strip under the existing (previously unused) signalsPlot.
+        ``self._ui_settings`` is loaded at the top of ``__init__``.
         """
-        self._ui_settings = UISettings(self._pick_ui_settings_path())
         self.scopeControls = ScopeControls(self._ui_settings, self)
         # signalsTab's layout is set in mainWindowUi (setLayout), so it is
         # never None here; assert for the type-checker and fail loud if the
@@ -287,6 +359,37 @@ class mainWindow(mainWindowUi):
             return " ---"
         return f"{float(value):.2f}"
 
+    def _heater_state_text(self) -> str:
+        """Heater drive state for the always-visible indicator."""
+        if self.controller is None:
+            return "---"
+        if self._run_thread is not None:
+            return "RUN"
+        if getattr(self.controller, "is_holding", False):
+            return "HOLD"
+        if self._final_value_held:
+            return "FINAL VALUE"
+        if self._zero_unconfirmed:
+            return "UNCONFIRMED"
+        return "OFF"
+
+    def _refresh_heater_indicator(self) -> None:
+        """Show whether the heater is powered (red while driven or unknown)."""
+        text = self._heater_state_text()
+        if text == "UNCONFIRMED":
+            tip = ("0 V could not be confirmed on every AO channel: press HEATER "
+                   "OFF again or OFF (disconnect), and check the rig.")
+        elif text in ("RUN", "HOLD", "FINAL VALUE"):
+            tip = "Heater powered: press Off / Stop (or disconnect) to drive 0 V."
+        else:
+            tip = "Heater not driven by the program."
+        alarm = text in ("RUN", "HOLD", "FINAL VALUE", "UNCONFIRMED")
+        self.heaterStateLabel.setText(text)
+        self.heaterStateLabel.setStyleSheet(
+            "font-weight: bold; color: #D22525;" if alarm else "font-weight: bold;"
+        )
+        self.heaterStateLabel.setToolTip(tip)
+
     def print_debug(self):
         logger.debug("Debug button pressed")
         print(self.settings.sample_rate)
@@ -305,36 +408,66 @@ class mainWindow(mainWindowUi):
         # network path. Either way the GUI only sees a DeviceController.
         logger.info("Connect pressed (run_without_hardware=%s)",
                     self.sysNoHardware.isChecked())
+        if self.controller is not None:
+            # A second connect would build a new controller and orphan the
+            # live one (DAQ handle, ring thread, possibly a powered heater) --
+            # the GUI could then no longer stop it.
+            logger.warning("Connect pressed while already connected; ignored")
+            ErrorWindow("Already connected.\nPress OFF to disconnect before reconnecting.")
+            return
         if self.sysNoHardware.isChecked():
             self._connect_local()
             return
+        controller = None
         try:
-            self.controller = TangoDeviceController(self.settings)
-            self.controller.connect()
+            controller = TangoDeviceController(self.settings)
+            self.controller = controller
+            controller.connect()
             self._after_connect()
         except Exception:
             error_text = ("No connection to the device or\nTANGO module not found!\n"
                           "Falling back to local (mock) mode.")
             ErrorWindow(error_text)
-            self.controller = None
+            self._drop_failed_controller(controller)
             self.run_no_hardware()
 
     def _connect_local(self):
         """Open the in-process backend (real DAQ if present, else mock)."""
+        controller = None
         try:
             back_settings = BackSettings(os.path.abspath(SETTINGS_FILE_REL_PATH))
-            self.controller = LocalDeviceController(
+            controller = LocalDeviceController(
                 back_settings,
                 calibration_path=self.settings.calib_path,
+                # Live-ring depth from the front-end config (it used to fall
+                # back to the controller's built-in 2 s while the scope
+                # controls assumed Ring.MaxSeconds).
+                ring_max_seconds=self._ui_settings.ring_max_seconds,
             )
-            self.controller.connect()
+            self.controller = controller
+            controller.connect()
             self._after_connect()
             self.start_live_stream()
         except Exception as exc:
             ErrorWindow(self._local_connect_error_text(exc))
             logger.exception("Local backend failed to start")
-            self.controller = None
+            self._drop_failed_controller(controller)
             self.sysStatusLabel.setText("Connection failed")
+
+    def _drop_failed_controller(self, controller) -> None:
+        """Release a controller whose connect / post-connect setup failed.
+
+        ``disconnect()`` zeroes AO and closes whatever part of the device did
+        open; dropping the reference alone would orphan a half-open DAQ handle,
+        ring thread and ``atexit`` hook that the GUI could no longer reach.
+        """
+        if controller is not None:
+            try:
+                controller.disconnect()
+            except Exception:
+                logger.exception("Releasing a failed connection failed")
+        self.controller = None
+        self._update_controls()
 
     @staticmethod
     def _local_connect_error_text(exc: Exception) -> str:
@@ -366,9 +499,31 @@ class mainWindow(mainWindowUi):
             self.apply_default_calib()
         else:
             self.apply_calib()
-        for item in (self.experimentBox, self.controlTab):
-            item.setEnabled(True)
         if self.controller is not None:
+            # Start from a known heater state: a crashed previous session could
+            # have left the DAC latched, and the heater indicator must not show
+            # OFF unless 0 V was actually driven.
+            self._zero_unconfirmed = not self.controller.heater_off()
+            if self._zero_unconfirmed:
+                ErrorWindow(
+                    "Could not confirm 0 V on every AO channel at connect "
+                    "(see the log).\nCheck the rig before running."
+                )
+            self._final_value_held = False
+            self._heater_driven = False
+            # The GUI's modulation (persisted on Apply) is the source of truth;
+            # push it so e.g. a settings file loaded this session applies too.
+            try:
+                self.controller.set_modulation(
+                    self.settings.modulation_frequency,
+                    self.settings.modulation_amplitude,
+                    self.settings.modulation_offset,
+                )
+            except NotImplementedError:
+                pass  # e.g. the legacy Tango server owns its modulation
+            except ValueError as exc:
+                ErrorWindow("The modulation in the settings was not applied:\n"
+                            f"{exc}\nFix it in the Modulation block and press Apply.")
             # Idle monitor runs at the default rate; show the selected mode's
             # configured rate in the field and treat the loaded config as
             # confirmed (P1-31 Apply gate).
@@ -384,6 +539,7 @@ class mainWindow(mainWindowUi):
             self.sysStatusLabel.setText(f"Connected: {desc}")
             logger.info("Connected backend: %s", desc)
             self._stats.record(stats.CONNECT)
+        self._update_controls()
 
     def disconnect(self):
         logger.info("Disconnect pressed")
@@ -394,19 +550,22 @@ class mainWindow(mainWindowUi):
         # erroring on a half-disconnected backend (P1-17 step 7b).
         if self._run_thread is not None and self.controller is not None:
             self.controller.stop_run()
-            self._run_thread.join(timeout=3.0)
+            self._run_thread.join(timeout=self._ui_settings.run_stop_join_timeout_s)
             self._run_thread = None
             self._run_worker = None
-            self._set_running(False)
         self._heater_driven = False
+        self._final_value_held = False  # controller.disconnect() zeroes AO
+        self._zero_unconfirmed = False  # no backend -> the indicator shows "---"
+        self._armed_mode = None          # the backend (and its armed mode) goes away
         if self.controller is not None:
             self.controller.disconnect()
             self.controller = None
-        [item.setEnabled(False) for item in [self.experimentBox, self.controlTab]]
-        self.sysNoHardware.setEnabled(True)
         self.sysStatusLabel.setText("Not connected")
+        self._update_controls()  # panels disabled, ON re-enabled
     
     def select_data_path(self):
+        if self._refuse_while_busy("Changing the data path"):
+            return
         dpath = qt.QFileDialog.getExistingDirectory(self, "Choose folder to save experiment files", \
                                                     None, qt.QFileDialog.ShowDirsOnly)
         if dpath:
@@ -509,6 +668,10 @@ class mainWindow(mainWindowUi):
         if self.controller is None:
             ErrorWindow("No backend connection: connect first to auto-zero R-correction.")
             return
+        # It rewrites the calibration: not under a recorded run (whose result
+        # is calibrated with it); allowed during an eternal hold.
+        if self._refuse_while_busy("R-correction auto-zero", allow_hold=True):
+            return
         rep = self.controller.rhcorr_report()
         if not rep.get("available"):
             MessageWindow(
@@ -567,6 +730,8 @@ class mainWindow(mainWindowUi):
     # Calibration   
 
     def select_calibration_file(self):
+        if self._refuse_while_busy("Changing the calibration file"):
+            return
         fname = qt.QFileDialog.getOpenFileName(self, "Choose calibration file", None, "*.json")[0]
         if fname:
             self.settings.calib_path = _relative_if_under_cwd(fname)
@@ -577,9 +742,13 @@ class mainWindow(mainWindowUi):
     def apply_calib(self):
         if self.controller is None:
             return
+        if self._refuse_while_busy("Applying a calibration"):
+            return
         fpath = self.calibPathInput.text()
         logger.info("Apply calibration: %s", fpath)
         if os.path.exists(os.path.abspath(fpath)):
+            # The armed AO profile was converted T -> V with the old calibration.
+            self._disarm("calibration changed")
             with open(self.calibPathInput.text(), 'r') as f:
                 raw_calib = json.load(f)
                 str_calib = json.dumps(raw_calib)
@@ -590,7 +759,10 @@ class mainWindow(mainWindowUi):
     def apply_default_calib(self):
         if self.controller is None:
             return
+        if self._refuse_while_busy("Applying the default calibration"):
+            return
         logger.info("Apply default calibration")
+        self._disarm("calibration changed")
         self.controller.apply_default_calibration()
         self.get_calib_from_device()
         self.calibPathInput.setText(os.path.abspath(DEFAULT_CALIBRATION_FILE_REL_PATH))
@@ -644,6 +816,8 @@ class mainWindow(mainWindowUi):
     def apply_sample_rate(self):
         if self.controller is None:
             return
+        if self._refuse_while_busy("Changing the sample rate"):
+            return
         try:
             rate = int(self.scanSampleRateInput.text())
         except ValueError:
@@ -652,21 +826,50 @@ class mainWindow(mainWindowUi):
         # Session override of the selected mode's rate; AO == AI is kept by the
         # controller, which rejects odd / sub-Nyquist rates. Only confirm the
         # Apply gate (enabling arm/set) once the rate is accepted.
+        mode = self._selected_mode()
         try:
-            self.controller.override_mode_rate(self._selected_mode(), rate)
+            self.controller.override_mode_rate(mode, rate)
         except ValueError as exc:
             ErrorWindow(f"Invalid sample rate:\n{exc}")
             return
-        logger.info("Apply sample rate: %d Hz (mode=%s)", rate, self._selected_mode())
+        logger.info("Apply sample rate: %d Hz (mode=%s)", rate, mode)
+        # An armed profile was built at the previous rate; replaying it at the
+        # new one would time-scale the program (ramp rates included).
+        self._disarm("sample rate changed")
+        # Persist the per-mode rate so the back-end (which reads settings.json
+        # at connect) and the next session use what was applied.
+        self.settings.set_mode_sample_rate(mode, rate)
+        self._persist_settings("sample rate")
         self._set_rate_confirmed(True)
 
     def reset_sample_rate(self):
+        """Discard an unapplied rate edit: back to the saved rate of this mode
+        (also on the back-end), so screen, back-end and file agree."""
         if self.controller is None:
             return
-        self.controller.reset_sample_rate()
-        self.scanSampleRateInput.setText(str(self.controller.rate_for_mode(self._selected_mode())))
-        logger.info("Reset sample rate (mode=%s)", self._selected_mode())
+        if self._refuse_while_busy("Resetting the sample rate"):
+            return
+        mode = self._selected_mode()
+        rate = int(self.settings.sample_rate_by_mode.get(mode, self.settings.sample_rate))
+        try:
+            self.controller.override_mode_rate(mode, rate)
+        except ValueError as exc:
+            ErrorWindow(f"The saved {mode} sample rate is invalid:\n{exc}")
+            return
+        self._disarm("sample rate reset")
+        self.scanSampleRateInput.setText(str(rate))
+        logger.info("Reset sample rate: %d Hz (mode=%s)", rate, mode)
         self._set_rate_confirmed(True)
+
+    def _persist_settings(self, what: str) -> None:
+        """Save settings.json now so an applied change survives a restart."""
+        try:
+            self.save_settings_to_file()
+            self._stats.record(stats.SETTINGS_SAVED)
+        except Exception as exc:
+            logger.exception("Could not save settings after a %s change", what)
+            ErrorWindow(f"The {what} change is applied for this session but could "
+                        f"not be saved to the settings file:\n{exc}")
 
     def get_sample_rate_from_device(self):
         if self.controller is None:
@@ -674,17 +877,37 @@ class mainWindow(mainWindowUi):
         return self.controller.get_sample_rate()
 
     def apply_modulation_params(self):
+        """Apply the modulation to the running back-end and persist it.
+
+        All-or-nothing: the back-end validates first (finite, >= 0, Nyquist for
+        every mode rate, peak within safe_voltage); only then the GUI settings
+        change and are saved. Any armed program is discarded -- slow bakes the
+        modulation into its AO profile at arm.
+        """
+        if self._refuse_while_busy("Changing the modulation"):
+            return
         try:
-            self.settings.modulation_frequency = float(self.freqInput.text())
-            self.settings.modulation_amplitude = float(self.amplitudeInput.text())
-            self.settings.modulation_offset = float(self.offsetInput.text())
+            freq = float(self.freqInput.text())
+            amp = float(self.amplitudeInput.text())
+            off = float(self.offsetInput.text())
         except ValueError:
             ErrorWindow("Modulation inputs must be numeric.")
             return
-        logger.info("Apply modulation: f=%s Hz, amp=%s V, offset=%s V",
-                    self.settings.modulation_frequency,
-                    self.settings.modulation_amplitude,
-                    self.settings.modulation_offset)
+        if self.controller is not None:
+            try:
+                self.controller.set_modulation(freq, amp, off)
+            except NotImplementedError as exc:
+                ErrorWindow(f"Modulation not applied: {exc}.")
+                return
+            except ValueError as exc:
+                ErrorWindow(f"Invalid modulation -- not applied:\n{exc}")
+                return
+        self.settings.modulation_frequency = freq
+        self.settings.modulation_amplitude = amp
+        self.settings.modulation_offset = off
+        self._disarm("modulation changed")
+        self._persist_settings("modulation")
+        logger.info("Apply modulation: f=%s Hz, amp=%s V, offset=%s V", freq, amp, off)
 
     def reset_modulation_params(self):
         self.freqInput.setText(str(self.settings.modulation_frequency))
@@ -724,6 +947,8 @@ class mainWindow(mainWindowUi):
         set-and-hold, so it uses its own controls.
         """
         logger.info("Mode changed -> %s", self._selected_mode())
+        # The armed program belongs to the previous mode: Start must not run it.
+        self._disarm("mode changed")
         is_iso = self._selected_mode() == "iso"
         for name in self._RAMP_WIDGET_NAMES:
             getattr(self, name).setVisible(not is_iso)
@@ -741,8 +966,83 @@ class mainWindow(mainWindowUi):
     def _set_rate_confirmed(self, confirmed: bool) -> None:
         """Gate the experiment-launch buttons on the Apply state (P1-31)."""
         self._rate_confirmed = confirmed
-        self.armButton.setEnabled(confirmed)
-        self.setTempVoltButton.setEnabled(confirmed)
+        self._update_controls()
+
+    def _disarm(self, reason: str) -> None:
+        """Discard the armed ramp program (Start disabled until the next Arm)."""
+        if self._armed_mode is not None:
+            logger.info("Armed %s program discarded (%s); press Arm again",
+                        self._armed_mode, reason)
+        self._armed_mode = None
+        self._update_controls()
+
+    def _on_program_edited(self, *_args) -> None:
+        """Slot for every program-editor change signal: discard the armed
+        program so Start can only run what the editor shows."""
+        self._disarm("program edited")
+
+    def _armed_for_selected_mode(self) -> bool:
+        """True if the armed program belongs to the currently selected mode."""
+        return self._armed_mode is not None and self._armed_mode == self._selected_mode()
+
+    def _refuse_while_busy(self, action: str, allow_hold: bool = False) -> bool:
+        """Refuse ``action`` while a run (or, unless ``allow_hold``, an eternal
+        hold) is active. Returns True -- after an error pop-up -- if refused.
+
+        Backs up the disabled buttons for paths that bypass them (the
+        non-modal calibration / settings dialogs, programmatic calls).
+        """
+        if self._run_thread is not None:
+            reason = "an experiment is running"
+        elif not allow_hold and self._controller_holding():
+            reason = "an iso hold is active"
+        else:
+            return False
+        logger.warning("%s refused: %s", action, reason)
+        ErrorWindow(f"{action} is not possible while {reason}.\n"
+                    "Stop it first (Stop / Off / HEATER OFF).")
+        return True
+
+    def _controller_holding(self) -> bool:
+        """True while an eternal iso hold drives the heater."""
+        return self.controller is not None and bool(
+            getattr(self.controller, "is_holding", False))
+
+    def _update_controls(self) -> None:
+        """Derive every launch/stop button's enable state from the session.
+
+        Single source of truth (call it after any state change):
+
+        * a run in flight -> only Stop, iso Off and HEATER OFF act;
+        * an eternal iso hold -> the hold must be ended (Off / HEATER OFF)
+          before another mode can be selected, armed or started: its
+          CONTINUOUS AO scan would collide with the next run's AO, and the iso
+          Off button is hidden in the other modes. Set stays enabled (re-Set
+          changes the setpoint);
+        * Start only while the armed program belongs to the selected mode.
+        """
+        connected = self.controller is not None
+        running = self._run_thread is not None
+        locked = running or self._controller_holding()
+        # Connect only from the disconnected state (a second connect would
+        # orphan the live controller); the backend choice is fixed meanwhile.
+        self.sysOnButton.setEnabled(not connected)
+        self.sysNoHardware.setEnabled(not connected)
+        # Data path / calibration / sample rate / modulation are frozen while
+        # the heater is under program control: a rate change restarts the live
+        # ring under the recorder, a calibration change alters T -> V mid-run.
+        self.experimentBox.setEnabled(connected and not locked)
+        self.controlTab.setEnabled(connected)
+        self.heaterOffButton.setEnabled(connected)
+        # R-corr writes the calibration: not during a recorded run (allowed
+        # during an eternal hold -- it needs a powered heater).
+        self.rhcorrButton.setEnabled(not running)
+        self.modeComboBox.setEnabled(not locked)
+        self.armButton.setEnabled(not locked and self._rate_confirmed)
+        self.startButton.setEnabled(not locked and self._armed_for_selected_mode())
+        self.stopButton.setEnabled(running)
+        self.setTempVoltButton.setEnabled(not running and self._rate_confirmed)
+        self._refresh_heater_indicator()
 
     def _segment_mode(self) -> bool:
         """True when the segment editor (not the raw points table) is active."""
@@ -759,12 +1059,21 @@ class mainWindow(mainWindowUi):
             getattr(self, name).setVisible(seg)
         for name in ("experimentTimeComboBox", "experimentTempComboBox", "experimentTable"):
             getattr(self, name).setVisible(not seg)
+        # The other editor is now the source of the program.
+        self._disarm("program input mode changed")
 
     # ===================================
     # Fast / slow heating (ramp editor)
 
     def fh_arm(self):
         """Build the ramp program (segment editor or raw points) and arm it."""
+        # Arming replaces the back-end's mode object -- never under a running
+        # experiment or an eternal hold.
+        if self._refuse_while_busy("Arming a program"):
+            return
+        # Whatever was armed before is superseded -- even if this arm fails,
+        # Start must not fall back to the previous program.
+        self._disarm("re-arm")
         if self._segment_mode():
             built = self._build_tables_from_segments()
             if built is None:
@@ -954,6 +1263,8 @@ class mainWindow(mainWindowUi):
         logger.info("Armed %s: %d program points (input=%s)",
                     self._selected_mode(), len(self.time_table),
                     "segments" if self._segment_mode() else "raw")
+        self._armed_mode = self._selected_mode()
+        self._update_controls()  # Start now runs exactly this program
         self._stats.record(stats.ARM)
 
     def _fh_plot_df(self, df):
@@ -975,53 +1286,168 @@ class mainWindow(mainWindowUi):
             self.mainTabWidget.setCurrentIndex(1)
         self.resultsDataWidget.resultPlot.resetZoom()
 
-    #: Max points plotted in the result view; the on-disk record can be far
-    #: larger, so we read it back decimated (P1-17 step 4c-3).
-    _RESULT_PLOT_MAX_POINTS = 5000
-
     def fh_run(self):
         logger.info("Start pressed (mode=%s)", self._selected_mode())
         if self.controller is None:
             ErrorWindow("No backend connection: cannot run experiment.")
             return
-        self._start_run_worker()
+        if not self._armed_for_selected_mode():
+            # controller.run() runs whatever the backend armed last -- possibly
+            # another mode or a stale program -- so never call it unarmed.
+            logger.warning("Start refused: no %s program armed", self._selected_mode())
+            ErrorWindow(
+                f"No {self._selected_mode()} program is armed.\n"
+                "Press Arm first (any change of mode, program, sample rate or "
+                "calibration discards the armed program)."
+            )
+            return
+        cal_path = self._next_data_path(self._selected_mode())
+        if cal_path is None:
+            return  # data folder unusable -- an error was shown, nothing ran
+        # "hold final value" unticked (default): the run ends at 0 V.
+        self._start_run_worker(cal_path=cal_path,
+                               hold_final_value=self.holdFinalValue.isChecked())
 
-    def _start_run_worker(self) -> bool:
+    def _next_data_path(self, mode: str) -> Optional[str]:
+        """Unique per-run result file in the chosen data folder.
+
+        ``<DataPath>/<Data.FileNameTemplate>`` (front-end config) with the run's
+        timestamp and mode. A run never overwrites an earlier result: if the
+        file -- or the ``<name>_raw.h5`` sibling a streaming run also writes --
+        already exists, ``_1``, ``_2``, ... is appended. Returns None (after an
+        error pop-up) if the folder cannot be created or is not writable.
+        """
+        folder = self.settings.data_path
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            ErrorWindow(f"Cannot use the data folder {folder!r}:\n{exc}\n"
+                        "Choose another data path.")
+            return None
+        if not os.access(folder, os.W_OK):
+            ErrorWindow(f"The data folder {folder!r} is not writable.\n"
+                        "Choose another data path.")
+            return None
+        stamp = datetime.now().strftime(self._ui_settings.data_timestamp_format)
+        name = self._ui_settings.data_file_template.format(timestamp=stamp, mode=mode)
+        base, ext = os.path.splitext(os.path.join(folder, name))
+        candidate, n = base + ext, 1
+        while (os.path.exists(candidate)
+               or os.path.exists(f"{os.path.splitext(candidate)[0]}_raw{ext}")):
+            candidate = f"{base}_{n}{ext}"
+            n += 1
+        return candidate
+
+    def _start_run_worker(self, cal_path: Optional[str] = None,
+                          hold_final_value: bool = False) -> bool:
         """Launch ``controller.run()`` on a worker thread (P1-17 step 7).
 
         ``run()`` can block for the whole experiment (slow / finite-iso last
         minutes to hours), so doing it inline would freeze the GUI and make Stop
-        impossible. The worker writes the full record to disk and emits the
-        RunResult; we plot it (decimated) on completion. Returns False if a run
-        is already in flight or there is no backend.
+        impossible. The worker writes the full record to ``cal_path`` (see
+        ``_next_data_path``) and emits the outcome; we plot it (decimated) on
+        completion. ``hold_final_value`` keeps a completed program's final value
+        on the DAC instead of ending at 0 V. Returns False if a run is already
+        in flight or there is no backend.
         """
         if self.controller is None or self._run_thread is not None:
             return False
-        self._set_running(True)
-        worker = _RunWorker(self.controller)
+        worker = _RunWorker(self.controller, cal_path=cal_path,
+                            hold_final_value=hold_final_value)
         worker.finished.connect(self._on_run_finished)
         self._run_worker = worker  # keep a reference so it is not GC'd
+        self._final_value_held = False  # the new run takes over the AO
         self._run_thread = threading.Thread(target=worker.run, daemon=True)
         self._run_thread.start()
+        self._update_controls()
         self._stats.record(stats.RUN_STARTED)
         return True
 
-    def _on_run_finished(self, result):
-        """Main-thread slot: plot the finished run (decimated from disk)."""
+    def _on_run_finished(self, outcome):
+        """Main-thread slot: update the heater state, then plot the finished
+        run (decimated from disk). ``outcome`` is the ``_RunWorker`` dict."""
+        if outcome.get("worker") is not self._run_worker:
+            # A run that disconnect() gave up waiting for: its backend was torn
+            # down (and AO zeroed) meanwhile, so its outcome must not touch the
+            # state of the current session.
+            logger.warning("Ignoring the outcome of a stale run (backend was disconnected)")
+            return
         self._run_thread = None
         self._run_worker = None
-        self._heater_driven = False  # the run finished -> heater no longer driven
-        self._set_running(False)
+        result = outcome.get("result")
+        error = outcome.get("error")
+        # After the run the heater is driven only if its final value is held.
+        self._final_value_held = bool(outcome.get("held_final"))
+        self._heater_driven = self._final_value_held
+        zero_failed = (not self._final_value_held
+                       and outcome.get("heater_zeroed") is False
+                       and self.controller is not None)
+        self._zero_unconfirmed = zero_failed  # indicator: UNCONFIRMED, not OFF
+        self._update_controls()
         self._stats.record(stats.RUN_FINISHED)
-        if result is None or result.rows == 0:
-            # No data (e.g. an aborted run wrote nothing); clear the result plot
-            # rather than read a file that was never written.
-            logger.info("Run finished: no data (aborted or empty)")
+        if zero_failed:
+            heater_note = ("WARNING: 0 V could not be confirmed on every AO channel "
+                           "(see the log) -- press HEATER OFF or OFF and check the rig.")
+        elif self._final_value_held:
+            heater_note = "The final program value is held on the heater (FINAL VALUE)."
+        else:
+            heater_note = "The heater was driven to 0 V."
+
+        if error:
+            # The back-end fails loud (overrun, scan not running, ...): surface it.
+            logger.error("Run failed: %s", error)
+            self._show_run_status("Last run FAILED (see the log)")
+            ErrorWindow(f"The run failed:\n{error}\n\n{heater_note}")
             self._fh_plot_df(pd.DataFrame())
             return
-        logger.info("Run finished: %d rows -> %s", result.rows, result.cal_path)
-        data = read_calibrated_h5(result.cal_path, max_points=self._RESULT_PLOT_MAX_POINTS)
+        if zero_failed:
+            ErrorWindow(
+                "The run ended but 0 V could not be confirmed on every AO "
+                "channel (see the log).\nPress HEATER OFF or OFF (disconnect), "
+                "and check the rig."
+            )
+        if result is None:
+            logger.error("Run finished without a result (nothing armed in the back-end?)")
+            self._show_run_status("Last run did not start")
+            ErrorWindow("The run did not start: nothing was armed in the back-end.\n"
+                        "Press Arm and try again.")
+            self._fh_plot_df(pd.DataFrame())
+            return
+        if result.rows == 0:
+            # No data (e.g. aborted before the first sample); clear the result
+            # plot rather than read a file that was never written.
+            logger.info("Run finished: no data (aborted=%s)", result.aborted)
+            self._show_run_status(f"Last run ({result.mode}): no data", result.cal_path)
+            if result.aborted:
+                MessageWindow("The run was aborted before any data was recorded.")
+            self._fh_plot_df(pd.DataFrame())
+            return
+        logger.info("Run finished: %d rows -> %s (aborted=%s)",
+                    result.rows, result.cal_path, result.aborted)
+        name = os.path.basename(result.cal_path)
+        if result.aborted:
+            self._show_run_status(
+                f"Last run ({result.mode}): ABORTED, {result.rows} rows -> {name}",
+                result.cal_path)
+            MessageWindow(f"The run was aborted (Stop): partial data "
+                          f"({result.rows} rows) saved to\n{result.cal_path}")
+        else:
+            self._show_run_status(
+                f"Last run ({result.mode}): {result.rows} rows -> {name}", result.cal_path)
+        try:
+            data = read_calibrated_h5(
+                result.cal_path, max_points=self._ui_settings.result_max_plot_points)
+        except Exception as exc:
+            logger.exception("Could not read the result file %s", result.cal_path)
+            ErrorWindow(f"The run finished, but its result file could not be read "
+                        f"for plotting:\n{exc}\n\nFile: {result.cal_path}")
+            return
         self._fh_plot_df(pd.DataFrame(data))
+
+    def _show_run_status(self, text: str, path: str = "") -> None:
+        """Last-run summary in the status bar; the full file path in the tooltip."""
+        self.status_label.setText(text)
+        self.status_label.setToolTip(path)
 
     def fh_stop(self):
         """Abort an in-flight run (zeroes the heater + finalises a partial)."""
@@ -1029,19 +1455,17 @@ class mainWindow(mainWindowUi):
         self._stats.record(stats.STOP)
         if self.controller is not None:
             self.controller.stop_run()
+        self._update_controls()
 
-    def _set_running(self, running: bool) -> None:
-        """Toggle button state for the duration of a run (P1-17 step 7).
-
-        Disables every experiment-launch control (fast/slow arm+start, iso Set)
-        and the mode combo; enables Stop. The iso Off button stays enabled -- it
-        is the abort for a finite iso run.
-        """
-        self.startButton.setEnabled(not running)
-        self.armButton.setEnabled(not running and self._rate_confirmed)
-        self.stopButton.setEnabled(running)
-        self.setTempVoltButton.setEnabled(not running and self._rate_confirmed)
-        self.modeComboBox.setEnabled(not running)
+    def heater_off_pressed(self):
+        """Always-visible HEATER OFF (any mode): abort a running experiment, or
+        end any hold / held final value at 0 V."""
+        logger.info("HEATER OFF pressed")
+        self._stats.record(stats.HEATER_OFF)
+        if self.controller is None:
+            ErrorWindow("No backend connection: nothing to switch off.")
+            return
+        self._heater_off_now()
 
     # ===================================
     # Iso (set) mode
@@ -1055,6 +1479,10 @@ class mainWindow(mainWindowUi):
         if self.controller is None:
             ErrorWindow("No backend connection: cannot set iso value.")
             return
+        # Re-Set during an eternal hold changes the setpoint (allowed); during
+        # a recorded run it would re-arm under the running experiment.
+        if self._refuse_while_busy("Setting an iso value", allow_hold=True):
+            return
         if not self._rate_confirmed:
             ErrorWindow("Press Apply to confirm the sample rate before setting iso.")
             return
@@ -1063,25 +1491,39 @@ class mainWindow(mainWindowUi):
         except ValueError:
             ErrorWindow("Iso input must be numeric.")
             return
-        # Optional hold duration (seconds). Empty -> eternal hold until Off;
-        # a positive value runs a timed iso program that auto-returns to 0 V.
-        duration = 0.0
+        # Optional hold duration (seconds). Only an EMPTY field means an endless
+        # hold until Off; anything else must be a finite number >= 1 ms -- "0"
+        # or a negative value must not silently become an endless hold.
+        duration: Optional[float] = None
         dtext = self.setDurationInput.text().strip()
         if dtext:
             try:
                 duration = float(dtext)
             except ValueError:
-                ErrorWindow("Iso duration must be numeric seconds, or empty for eternal hold.")
+                duration = float("nan")
+            if not math.isfinite(duration) or round(duration * 1000) < 1:
+                ErrorWindow(
+                    "Iso duration must be a positive number of seconds (at least "
+                    "0.001 s), or empty for an endless hold until Off."
+                )
                 return
         key = "temp" if self.setComboBox.currentText() == "Temperature" else "volt"
         logger.info("iso Set: %s=%s, duration=%s", key, value,
-                    f"{duration}s" if duration > 0 else "hold")
-        if duration > 0:
+                    f"{duration}s" if duration is not None else "hold")
+        # Arming iso replaces the backend's armed mode: any ramp program armed
+        # from the editor is gone, so Start must not claim it is still armed.
+        self._disarm("iso Set")
+        if duration is not None:
             # Finite iso experiment: arm a constant program of duration D and run
             # it on the worker thread -- this RECORDS (raw U + calibrated T) and
             # auto-stops after D (P1-17 step 5/7). Off acts as the abort.
             program = {self.HEATER_CHANNEL_KEY: {
                 "time": [0, int(round(duration * 1000))], key: [value, value]}}
+            # Resolve the per-run result file first: nothing is armed if the
+            # data folder is unusable.
+            cal_path = self._next_data_path("iso")
+            if cal_path is None:
+                return
             # Block the launch with a warning if the iso setpoint is outside the
             # operator safety limits (per-mode temp range); see P1-38.
             try:
@@ -1095,7 +1537,7 @@ class mainWindow(mainWindowUi):
                 return
             self._heater_driven = True
             self._stats.record(stats.ISO_SET)
-            if not self._start_run_worker():
+            if not self._start_run_worker(cal_path=cal_path):
                 self._heater_driven = False  # a run was already in flight
         else:
             # Eternal hold (no recording): drive AO and hold until Off. The
@@ -1114,25 +1556,50 @@ class mainWindow(mainWindowUi):
                 return
             self.controller.start_iso_hold()
             self._heater_driven = True
+            self._final_value_held = False  # the hold now owns the AO
+            self._update_controls()  # lock mode / Arm / Start while holding
             self._stats.record(stats.ISO_SET)
 
     def unset_temp_volt(self):
+        """Iso "Off": abort a timed iso run, or end a hold at a true 0 V.
+
+        Off never re-arms a "0 V" iso setpoint: with AC modulation configured
+        that still added the modulation on top and left a clipped half-sine on
+        the heater. It calls ``heater_off`` (``zero_ao``: stops the AO scan and
+        drives every channel to 0 V), or ``stop_run`` while a run is in flight.
+        """
         if self.controller is None:
             return
         logger.info("iso Off pressed")
         self._stats.record(stats.ISO_OFF)
-        # "Off": if a finite iso run is in flight it acts as Stop (abort ->
-        # zero + finalise partial). Otherwise it ends an eternal hold by actively
-        # driving 0 V (a bare AO stop would latch the last setpoint hot).
+        self._heater_off_now()
+
+    def _heater_off_now(self) -> bool:
+        """Abort a running experiment, or drive the heater to 0 V when idle.
+
+        While a run is in flight, ``stop_run`` aborts it and the run's own abort
+        path zeroes AO on the manager that owns the scan. Otherwise
+        ``heater_off`` zeroes every AO channel and ends any eternal hold.
+        Returns False (after an error pop-up) if 0 V could not be confirmed.
+        """
+        if self.controller is None:
+            return False
         if self._run_thread is not None:
             self.controller.stop_run()
-            return
+            return True
         self._cancel_iso_timer()
-        chan_temp_volt = {self.HEATER_CHANNEL_KEY: {"volt": 0}}
-        self.chan_temp_volt_str = json.dumps(chan_temp_volt)
-        self.controller.arm_iso_mode(self.chan_temp_volt_str)
-        self.controller.start_iso_hold()
+        ok = self.controller.heater_off()
         self._heater_driven = False
+        self._final_value_held = False
+        self._zero_unconfirmed = not ok  # indicator: UNCONFIRMED, never a false OFF
+        self._update_controls()  # a hold ended -> unlock mode / Arm / Start
+        if not ok:
+            ErrorWindow(
+                "Heater OFF could not be confirmed: 0 V was not confirmed on "
+                "every AO channel (see the log).\nPress OFF to disconnect, and "
+                "check the rig before continuing."
+            )
+        return ok
 
     def _cancel_iso_timer(self):
         if self._iso_timer is not None:
@@ -1164,6 +1631,9 @@ class mainWindow(mainWindowUi):
         if not fpath:
             fpath = os.path.abspath(SETTINGS_FILE_REL_PATH)
         else:
+            # A successful load disconnects the device: never mid-experiment.
+            if self._refuse_while_busy("Loading settings"):
+                return
             fpath = qt.QFileDialog.getOpenFileName(self, "Choose file with settings:", None, "*.json")[0]
         try:
             self.settings = FrontSettings(fpath)
@@ -1177,13 +1647,50 @@ class mainWindow(mainWindowUi):
 
     def reset_settings(self):
         # reset config params; used default attributes from Params class
+        if self._refuse_while_busy("Resetting settings"):
+            return
         logger.info("Settings reset to default")
         self.settings = FrontSettings(DEFAULT_SETTINGS_FILE_REL_PATH)
 
+    def _heater_busy(self) -> bool:
+        """True while the heater is under program control (run / hold / held
+        final value)."""
+        return self.controller is not None and (
+            self._run_thread is not None
+            or self._controller_holding()
+            or self._final_value_held
+        )
+
     def closeEvent(self, event):
-        # dumping current settings to ./settings/settings.json and closing all the windows
+        """Close: confirm while the heater is under program control, then stop
+        everything before exiting -- abort any run / end any hold, drive AO to
+        0 V and release the DAQ (``disconnect``) -- and save the settings.
+        Cancel keeps the window and the experiment running."""
+        if self._shut_down:
+            # Already stopped + saved; re-entered through the close-all loop
+            # below (closing one top-level window closes the others).
+            return
+        if self._heater_busy():
+            state = self._heater_state_text()
+            prompt = (
+                f"The heater is under program control (state: {state}).\n\n"
+                "Quit anyway? Any run or hold will be aborted and every AO "
+                "channel driven to 0 V before the program exits."
+            )
+            if YesCancelWindow(prompt).exec() != qt.QMessageBox.Yes:
+                logger.info("Close cancelled by operator (heater state %s)", state)
+                if event is not None:
+                    event.ignore()
+                return
+        self._shut_down = True
         logger.info(self._stats.summary())
         logger.info("PIONER GUI closing")
+        try:
+            # Abort run / end hold, AO -> 0 V, release the DAQ. Never rely on
+            # the process-exit backstop, which races a still-running worker.
+            self.disconnect()
+        except Exception:
+            logger.exception("Disconnect on close failed")
         self.save_settings_to_file()
         for window in qt.QApplication.topLevelWidgets():
             window.close()

@@ -52,6 +52,7 @@ from pioner.back.modes import (
     save_run_to_h5,
 )
 from pioner.shared.calibration import Calibration
+from pioner.shared.modulation import ModulationParams
 from pioner.shared.constants import (
     CALIBRATION_FILE_REL_PATH,
     DEFAULT_CALIBRATION_FILE_REL_PATH,
@@ -151,6 +152,14 @@ class DeviceController(abc.ABC):
         """
         self.set_sample_rate(rate)
 
+    def set_modulation(self, frequency: float, amplitude: float, offset: float) -> None:
+        """Apply new AC modulation parameters (Hz, V, V) to the running backend.
+
+        Base fallback: not supported (the legacy Tango server owns its own
+        modulation settings).
+        """
+        raise NotImplementedError("this backend cannot change the modulation at runtime")
+
     # ------------------------------------------------------------------
     # Experiment (mode arm/run)
     # ------------------------------------------------------------------
@@ -159,15 +168,39 @@ class DeviceController(abc.ABC):
         """Arm ``mode_name`` (``fast`` / ``slow`` / ``iso``) with a JSON payload."""
 
     @abc.abstractmethod
-    def run(self) -> Optional["RunResult"]:
+    def run(self, cal_path: Optional[str] = None) -> Optional["RunResult"]:
         """Run the armed mode; return a :class:`RunResult` (paths + summary).
 
         The data lives on disk, not in the return value (``None`` if no mode is
         armed). Read it for display with ``modes.read_calibrated_h5``.
+        ``cal_path`` is the calibrated result file to write (streaming modes add
+        a ``<name>_raw.h5`` sibling); ``None`` keeps the legacy fixed
+        ``EXP_DATA_FILE_REL_PATH`` (``./data/exp_data.h5``, overwritten by every
+        run). The GUI always passes a fresh per-run path.
         """
 
     def stop_run(self) -> None:
         """Abort an in-flight run (only meaningful for iso today)."""
+
+    def heater_off(self) -> bool:
+        """Drive the heater to 0 V now (the operator's Off / heater-off).
+
+        Idle-path primitive: ends an eternal iso hold, or a final value that a
+        completed fast/slow ramp left latched on the DAC. While a run is in
+        flight use :meth:`stop_run` instead -- the run's abort path zeroes AO
+        on the manager that owns the scan.
+
+        Returns ``True`` only when the backend confirmed 0 V on every AO
+        channel. Base fallback for backends without direct AO access (the
+        legacy Tango path): delegate to :meth:`stop_run` (device-side stop --
+        ends an iso run, whose exit zeroes AO on the server, but nothing
+        zeroes a completed fast/slow ramp's final value) and return ``False``:
+        0 V cannot be confirmed from here, so the GUI must not report OFF.
+        """
+        self.stop_run()
+        logger.warning("heater_off: this backend cannot confirm 0 V on the AO "
+                       "channels (device-side stop only)")
+        return False
 
     def start_iso_hold(self) -> None:
         """Start an eternal iso hold (Set & hold) -- non-blocking.
@@ -295,6 +328,10 @@ class LocalDeviceController(DeviceController):
         # Active sample rate before fast was armed (fast switches to 20 kHz);
         # the ring is resumed at this rate after a fast run (P1-17 fast bullet).
         self._pre_fast_rate: Optional[int] = None
+        # Rate the armed mode's AO profile was built at (set by a successful
+        # arm). A run / hold always plays at this rate -- see
+        # _restore_armed_rate.
+        self._armed_rate: Optional[int] = None
         # Set by stop_run() while a run is in flight; cleared at run() entry.
         # Marks a RunResult / partial save as aborted (P1-17 step 4c-3).
         self._stop_requested: bool = False
@@ -488,12 +525,59 @@ class LocalDeviceController(DeviceController):
             by_mode[(mode_name or "").lower().strip()] = rate
         self.set_sample_rate(rate)
 
+    def set_modulation(self, frequency: float, amplitude: float, offset: float) -> None:
+        """Apply new AC modulation parameters (Hz, V, V) -- the GUI's Apply.
+
+        Validated before anything changes (all-or-nothing):
+
+        * all finite and >= 0;
+        * lock-in Nyquist against every configured per-mode rate
+          (``rate > 2 * f_mod`` whenever the modulation is active), the same
+          rule ``_validate_rate`` applies to rates;
+        * the modulation peak alone (``offset + amplitude``) within the heater
+          ``safe_voltage`` -- otherwise every program would be over-voltage.
+
+        Takes effect for the next arm (a slow profile / iso buffer bakes the
+        modulation in at arm) and for the lock-in of later runs. The P1-34
+        ``use_measured_reference`` opt-in is preserved.
+        """
+        values = {"frequency": frequency, "amplitude": amplitude, "offset": offset}
+        for name, v in values.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+                raise ValueError(f"modulation {name} must be a finite number, got {v!r}")
+            if v < 0:
+                raise ValueError(f"modulation {name} must be >= 0, got {v}")
+        frequency, amplitude, offset = float(frequency), float(amplitude), float(offset)
+        if frequency > 0 and amplitude > 0:
+            by_mode = getattr(self._settings, "sample_rate_by_mode", None) or {
+                "default": self.get_sample_rate()}
+            for mode, rate in by_mode.items():
+                if rate <= 2 * frequency:
+                    raise ValueError(
+                        f"f_mod={frequency} Hz is not below the lock-in Nyquist of the "
+                        f"{mode} sample rate {rate} Hz (need f_mod < {rate / 2})"
+                    )
+        safe = float(self._calibration.safe_voltage)
+        if offset + amplitude > safe:
+            raise ValueError(
+                f"modulation peak offset + amplitude = {offset + amplitude} V exceeds "
+                f"the heater safe voltage {safe} V"
+            )
+        old = self._settings.modulation
+        self._settings.modulation = ModulationParams(
+            frequency=frequency, amplitude=amplitude, offset=offset,
+            use_measured_reference=bool(getattr(old, "use_measured_reference", False)),
+        )
+        logger.info("Modulation set: f=%g Hz, amplitude=%g V, offset=%g V",
+                    frequency, amplitude, offset)
+
     # -- experiment ----------------------------------------------------
     def arm(self, mode_name: str, programs_json: str) -> None:
         if self._daq is None:
             raise RuntimeError("LocalDeviceController is not connected")
         programs = json.loads(programs_json)
         self._mode_name = mode_name.lower().strip()
+        self._armed_rate = None  # set again only if this arm succeeds
         # Apply this mode's configured (or session-overridden) sample rate
         # before building the mode, which reads ai_params.sample_rate (P1-31).
         # AO == AI is kept by set_sample_rate. Only switch when the rate
@@ -518,14 +602,38 @@ class LocalDeviceController(DeviceController):
         )
         self._mode.arm()
         self._last_programs = programs
-        logger.info("Mode %s armed", mode_name)
+        self._armed_rate = self.get_sample_rate()
+        logger.info("Mode %s armed at %d Hz", mode_name, self._armed_rate)
 
-    def run(self) -> Optional[RunResult]:
+    def _restore_armed_rate(self) -> None:
+        """Switch back to the rate the armed AO profile was built at.
+
+        The profile length was computed for the arm-time rate, while
+        ``finite_scan`` / the streaming path / the hold drive AO at the
+        *current* rate. A repeat run after a fast run (which restored the
+        monitor rate) -- or any rate change since arm -- would otherwise
+        time-scale the whole program: ramp rates beyond the limits validated at
+        arm, a different modulation frequency, a wrong time base.
+        """
+        if self._armed_rate is None:
+            return
+        current = self.get_sample_rate()
+        if current == self._armed_rate:
+            return
+        if self._mode_name == "fast":
+            # run() restores this monitor rate again after the fast scan.
+            self._pre_fast_rate = current
+        logger.info("Restoring the armed rate %d Hz (current %d Hz) before driving AO",
+                    self._armed_rate, current)
+        self.set_sample_rate(self._armed_rate)
+
+    def run(self, cal_path: Optional[str] = None) -> Optional[RunResult]:
         """Run the armed mode and return a :class:`RunResult` (paths, not data).
 
         The full record is written to disk (``cal_path`` calibrated T, plus
         ``raw_path`` raw U for the streaming modes); nothing is held in RAM as a
         returned frame, so a multi-hour run cannot exhaust memory (P1-17 4c-3).
+        ``cal_path=None`` writes the legacy fixed ``EXP_DATA_FILE_REL_PATH``.
         Per mode:
 
         * **slow** -- off-ring streaming: drive only the ramp AO on our manager,
@@ -542,8 +650,9 @@ class LocalDeviceController(DeviceController):
             logger.warning("run() called with no armed mode")
             return None
         self._stop_requested = False
-        logger.info("Run start: mode=%s", self._mode_name)
-        cal_path = EXP_DATA_FILE_REL_PATH
+        cal_path = cal_path or EXP_DATA_FILE_REL_PATH
+        logger.info("Run start: mode=%s -> %s", self._mode_name, cal_path)
+        self._restore_armed_rate()  # play the program at the rate it was built for
 
         streaming = self._provider is not None and self._provider.is_active()
         if self._mode_name == "slow" and streaming:
@@ -658,6 +767,9 @@ class LocalDeviceController(DeviceController):
             raise RuntimeError("start_iso_hold requires the iso mode")
         if self._em is None:
             raise RuntimeError("LocalDeviceController is not connected")
+        # The modulated hold buffer holds 1 s of samples at the arm-time rate;
+        # at another rate the AC frequency itself would change.
+        self._restore_armed_rate()
         self._mode.start_hold(self._em)
         self._iso_holding = True
         logger.info("iso hold started")
@@ -686,6 +798,28 @@ class LocalDeviceController(DeviceController):
         # Fast's finite_scan zeroes its own manager on cancel.
         if self._mode_name == "slow" and self._em is not None:
             self._em.zero_ao()
+
+    def heater_off(self) -> bool:
+        """Drive every AO channel to 0 V now and end any eternal iso hold.
+
+        ``zero_ao`` stops a running AO scan first, so a CONTINUOUS modulation
+        drive is torn down too. (The old GUI "Off" re-armed a 0 V iso setpoint
+        instead, which still added the AC modulation on top and left a clipped
+        0..amplitude half-sine on the heater.) Idle-path only: while a run is
+        in flight call :meth:`stop_run`, whose abort path zeroes AO on the
+        manager that owns the scan.
+
+        Returns ``True`` only if every AO channel was driven to 0 V.
+        """
+        if self._em is None:
+            return False  # not connected: nothing we can drive
+        ok = self._em.zero_ao()
+        self._iso_holding = False
+        if ok:
+            logger.info("Heater off: every AO channel driven to 0 V")
+        else:
+            logger.error("Heater off: could not confirm 0 V on every AO channel")
+        return ok
 
     def _pause_stream(self) -> None:
         if self._provider is not None and self._provider.is_active():
@@ -972,13 +1106,14 @@ class TangoDeviceController(DeviceController):
         self._device.select_mode(mode_name.lower().strip())
         self._device.arm(programs_json)
 
-    def run(self) -> Optional[RunResult]:
+    def run(self, cal_path: Optional[str] = None) -> Optional[RunResult]:
+        cal_path = cal_path or EXP_DATA_FILE_REL_PATH
         self._device.run()
-        frame = self._download_exp_data()  # writes EXP_DATA_FILE_REL_PATH
+        frame = self._download_exp_data(cal_path)  # writes cal_path
         rows = 0 if frame is None else int(len(frame))
         return RunResult(
             mode=getattr(self, "_mode_name", "") or "tango",
-            cal_path=EXP_DATA_FILE_REL_PATH,
+            cal_path=cal_path,
             rows=rows,
         )
 
@@ -986,19 +1121,19 @@ class TangoDeviceController(DeviceController):
         if self._device is not None:
             self._device.stop_run()
 
-    def _download_exp_data(self) -> Optional[pd.DataFrame]:
+    def _download_exp_data(self, path: str = EXP_DATA_FILE_REL_PATH) -> Optional[pd.DataFrame]:
         import requests  # lazy: only the Tango path needs HTTP
 
         url = self._http_host + "data/exp_data.h5"
         response = requests.get(url, verify=False)
-        os.makedirs(os.path.dirname(EXP_DATA_FILE_REL_PATH) or ".", exist_ok=True)
-        with open(EXP_DATA_FILE_REL_PATH, "wb") as f:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "wb") as f:
             f.write(response.content)
         try:
             import h5py
 
             frame = pd.DataFrame({})
-            with h5py.File(EXP_DATA_FILE_REL_PATH, "r") as h5:
+            with h5py.File(path, "r") as h5:
                 data = h5["data"]
                 for key in list(data.keys()):  # type: ignore[union-attr]
                     frame[key] = data[key][:]  # type: ignore[index]

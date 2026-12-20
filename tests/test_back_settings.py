@@ -275,3 +275,33 @@ def test_get_str_returns_valid_json():
     assert parsed["DAQ"]["hardware_trigger"] is False
     assert parsed["AI"]["sample_rate"] == settings.ai_params.sample_rate
     assert parsed["AO"]["low_channel"] == settings.ao_params.low_channel
+
+
+def test_front_settings_set_mode_sample_rate_round_trips(tmp_path: Path):
+    """A GUI rate Apply is saved as the capitalized per-mode map and reads back
+    identically in both FrontSettings and BackSettings (the back-end reads the
+    same file at connect)."""
+    from pioner.shared.constants import SCAN_FIELD, SAMPLE_RATE_FIELD
+    from pioner.shared.settings import FrontSettings, resolve_sample_rate_map
+
+    f = FrontSettings(DEFAULT_SETTINGS_FILE_REL_PATH)
+    f.set_mode_sample_rate("slow", 4000)
+    raw = f.get_exp_settings()[SCAN_FIELD][SAMPLE_RATE_FIELD]
+    assert raw["Slow"] == 4000 and raw["Default"] == f.sample_rate
+    assert resolve_sample_rate_map(raw)["slow"] == 4000
+
+    data = json.loads(Path(DEFAULT_SETTINGS_FILE_REL_PATH).read_text())
+    data["ExperimentSettings"][SCAN_FIELD][SAMPLE_RATE_FIELD] = raw
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps(data))
+    assert FrontSettings(str(p)).sample_rate_by_mode["slow"] == 4000
+    assert BackSettings(str(p)).sample_rate_by_mode["slow"] == 4000
+
+
+@pytest.mark.parametrize("mode, rate", [("turbo", 4000), ("slow", 0), ("slow", True), ("slow", 2.5)])
+def test_front_settings_set_mode_sample_rate_rejects_bad_input(mode, rate):
+    from pioner.shared.settings import FrontSettings
+
+    f = FrontSettings(DEFAULT_SETTINGS_FILE_REL_PATH)
+    with pytest.raises(ValueError):
+        f.set_mode_sample_rate(mode, rate)
