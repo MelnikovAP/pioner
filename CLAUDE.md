@@ -226,11 +226,20 @@ right but aren't. Keep them in mind when touching `back/modes.py`,
 - **Heater must reach 0 V on Off / disconnect / abort.** A bare scan-stop only
   halts the scan; the MCC DAC then holds its last sample until reset, so an
   eternal iso hold would leave the chip powered. `ExperimentManager.zero_ao`
-  drives every AO channel to 0 and is called by `LocalDeviceController`
-  `disconnect()`, on iso-hold abort (`stop_run`), and on any abnormal run exit
-  — cooperative cancel *or an exception* inside `finite_scan` / the streaming
-  run. Never stop a hold with a bare `stop_ao` — zero it. (Software can't protect against a GUI crash; real
-  bring-up stays attended.)
+  drives every AO channel to 0 (each channel attempted independently; returns
+  False if any failed) and is called by `LocalDeviceController`
+  `disconnect()`, `heater_off()` (the GUI's iso Off and the always-visible
+  HEATER OFF button), on iso-hold abort
+  (`stop_run`), and on any abnormal run exit — cooperative cancel *or an
+  exception* inside `finite_scan` / the streaming run. Never stop a hold with a
+  bare `stop_ao` — zero it. Never end a hold by re-arming a "0 V" iso setpoint
+  either: with AC modulation configured that still drives the modulation on top
+  (a clipped half-sine). The GUI also drives 0 V on connect and right after
+  every run, except a completed fast/slow run with "hold final value" ticked
+  (the back-end itself keeps a completed ramp's final sample on the DAC), and
+  closing the window disconnects (aborts + zeroes) instead of relying on the
+  `atexit` backstop.
+  (Software can't protect against a GUI crash; real bring-up stays attended.)
 - **AD595 cold-junction.** Channel 3, scaled 100 °C/V, with a polynomial
   correction below −12 °C (`hardware.correct_ad595`). Currently averaged over
   the whole scan, so for slow ramps >30 s expect up to ~0.5 °C drift error;

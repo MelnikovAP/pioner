@@ -289,6 +289,29 @@ class TestSampleRate:
         local_controller.run_fast_heat()
         assert local_controller.get_sample_rate() == 2000
 
+    def test_repeat_fast_run_plays_at_armed_rate(self, local_controller, tmp_path, monkeypatch):
+        # Re-running an armed fast program without re-arming: the monitor rate
+        # was restored after the first run, but the profile was built at
+        # 20 kHz, so the repeat must switch back. (It used to replay the 20 kHz
+        # buffer at 2 kHz: the program 10x time-scaled, a wrong time base.)
+        import pioner.back.device_controller as dc
+        monkeypatch.setattr(dc, "EXP_DATA_FILE_REL_PATH", str(tmp_path / "exp.h5"))
+        local_controller.arm_fast_heat(TestExperiment._FAST)
+        first = local_controller.run_fast_heat()
+        assert local_controller.get_sample_rate() == 2000
+        second = local_controller.run_fast_heat()
+        assert first is not None and second is not None
+        assert first.rows == second.rows == 20000           # 1 s at the armed 20 kHz
+        assert local_controller.get_sample_rate() == 2000   # monitor rate back
+
+    def test_hold_plays_at_armed_rate(self, local_controller):
+        local_controller.arm("iso", json.dumps({"ch1": {"volt": 0.5}}))
+        armed = local_controller.get_sample_rate()
+        local_controller.set_sample_rate(armed + 2000)      # changed after arm
+        local_controller.start_iso_hold()
+        assert local_controller.get_sample_rate() == armed
+        local_controller.heater_off()
+
     def test_override_mode_rate_is_used_on_arm(self, local_controller):
         # The UI 'Apply' overrides a mode's rate for the session; a later arm
         # of that mode must pick it up.
@@ -305,6 +328,59 @@ class TestSampleRate:
         # f_mod = 37.5 Hz in the fixture, so 50 Hz violates rate > 2*f_mod.
         with pytest.raises(ValueError):
             local_controller.override_mode_rate("slow", 50)
+
+
+class TestModulation:
+    """GUI modulation Apply -> running back-end (it used to stop at the GUI)."""
+
+    def test_set_modulation_applies_and_keeps_reference_flag(self, local_controller):
+        settings = local_controller._settings
+        settings.modulation = settings.modulation.__class__(
+            1.0, 0.0, 0.0, use_measured_reference=True)
+        local_controller.set_modulation(20.0, 0.05, 0.01)
+        mod = settings.modulation
+        assert (mod.frequency, mod.amplitude, mod.offset) == (20.0, 0.05, 0.01)
+        assert mod.use_measured_reference is True        # P1-34 opt-in preserved
+
+    @pytest.mark.parametrize("freq, amp, off", [
+        (-1.0, 0.1, 0.0),            # negative
+        (float("nan"), 0.1, 0.0),    # non-finite
+        (20.0, -0.1, 0.0),
+        (1500.0, 0.1, 0.0),          # 2000 Hz monitor/slow/iso rates: Nyquist 1000 Hz
+        (20.0, 5.0, 4.0),            # peak 9 V > safe_voltage 8 V
+    ])
+    def test_set_modulation_rejects_invalid_and_changes_nothing(self, local_controller, freq, amp, off):
+        before = local_controller._settings.modulation
+        with pytest.raises(ValueError):
+            local_controller.set_modulation(freq, amp, off)
+        assert local_controller._settings.modulation is before
+
+    def test_rate_validation_uses_the_applied_modulation(self, local_controller):
+        local_controller.set_modulation(900.0, 0.1, 0.0)
+        with pytest.raises(ValueError, match="Nyquist"):
+            local_controller.override_mode_rate("slow", 1600)   # 1600 <= 2 x 900
+
+    def test_base_backend_does_not_support_set_modulation(self):
+        from pioner.back.device_controller import TangoDeviceController
+
+        with pytest.raises(NotImplementedError):
+            TangoDeviceController(object()).set_modulation(20.0, 0.1, 0.0)
+
+    def test_base_backend_heater_off_cannot_confirm_zero(self):
+        """The Tango fallback only issues a device-side stop (nothing zeroes a
+        completed ramp's final value there), so it must not report 0 V."""
+        from pioner.back.device_controller import TangoDeviceController
+
+        calls = []
+
+        class _Device:
+            def stop_run(self):
+                calls.append("stop_run")
+
+        controller = TangoDeviceController(object())
+        controller._device = _Device()
+        assert controller.heater_off() is False
+        assert calls == ["stop_run"]
 
 
 class TestCalibration:
@@ -536,6 +612,41 @@ class TestIsoHold:
         controller.disconnect()
         # zero_ao ran before release, so the last commanded heater value is 0.
         assert shared.iso_voltages.get(1) == 0.0
+
+    def test_heater_off_ends_modulated_hold_at_true_zero(self):
+        # With AC modulation configured, a hold drives a CONTINUOUS AO scan.
+        # heater_off must stop that scan and leave every channel at 0 V -- not
+        # a clipped 0..amplitude half-sine (the old "re-arm a 0 V setpoint" Off).
+        settings = BackSettings(DEFAULT_SETTINGS_FILE_REL_PATH)
+        assert settings.modulation.enabled  # default 37.5 Hz / 0.1 V
+        controller = LocalDeviceController(settings)
+        controller.connect()
+        try:
+            controller.arm("iso", json.dumps({"ch1": {"volt": 0.5}}))
+            controller.start_iso_hold()
+            shared = _ao_shared(controller)
+            assert shared.ao_buffer is not None  # modulated scan is running
+            assert controller.heater_off() is True
+            assert shared.ao_buffer is None      # AO scan stopped
+            for ch in range(settings.ao_params.low_channel,
+                            settings.ao_params.high_channel + 1):
+                assert shared.iso_voltages.get(ch) == 0.0, f"AO ch{ch} not at 0 V"
+            assert controller.is_holding is False
+            assert controller.is_streaming()      # AI untouched
+        finally:
+            controller.disconnect()
+
+    def test_heater_off_when_idle_drives_zero(self, local_controller):
+        # Idle (nothing armed): still a safe, explicit 0 V on every channel.
+        em = local_controller._em
+        assert em is not None
+        em.ao_set(1, 0.5)  # e.g. a final ramp value left latched on the DAC
+        assert local_controller.heater_off() is True
+        assert _ao_shared(local_controller).iso_voltages.get(1) == 0.0
+
+    def test_heater_off_not_connected_reports_false(self):
+        controller = LocalDeviceController(BackSettings(DEFAULT_SETTINGS_FILE_REL_PATH))
+        assert controller.heater_off() is False
 
 
 def test_streaming_run_zeroes_heater_on_exception(local_controller, monkeypatch):

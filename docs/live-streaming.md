@@ -363,7 +363,12 @@ backend, but defers the mode refactor and the disk recorder.
   persistent ring buffer feeds the live plot:
   - **Eternal hold (default GUI "Set", P1-5):** `start_iso_hold()` ->
     `IsoMode.start_hold()` drives the setpoint and returns immediately (no AI
-    scan, no blocking); "Off" / a timed-program timer halts it via `stop_ao`.
+    scan, no blocking); "Off" ends it via `heater_off()` (`zero_ao`: stops the
+    AO scan and drives every channel to 0 V -- a bare `stop_ao` would latch
+    the setpoint). A timed iso program is the finite run below, not a timer.
+    While the hold is active the GUI locks the mode combo, Arm and Start (its
+    CONTINUOUS AO scan would collide with another run's AO); the System-box
+    HEATER OFF button ends it from any mode.
   - **Finite / timed run:** `IsoMode.run()` with an injected
     `ExperimentManager` + `snapshot` callable, via
     `LocalDeviceController._run_iso_streaming()` (primed `read_new` cursor
@@ -375,8 +380,10 @@ backend, but defers the mode refactor and the disk recorder.
   `controller.arm(mode_name, ...)` / `run()`); slow layers AC modulation in
   the backend from the Modulation block. Iso uses the Set/Off controls. The
   handler `_on_mode_changed` toggles which block is visible.
-- **Iso disk save**: `LocalDeviceController.run()` and the Tango
-  `run()` persist `exp_data.h5` for any mode including iso.
+- **Iso disk save**: `LocalDeviceController.run(cal_path)` and the Tango
+  `run(cal_path)` persist the run file for any mode including iso (`cal_path`
+  defaults to `data/exp_data.h5`; the GUI passes a new per-run file in the
+  chosen data path, never overwriting an earlier one).
 - **Tests**: provider + ring (`test_acquisition_*.py`), device controller
   on mock (`test_device_controller.py`, incl. iso live-stream regression),
   UI settings (`test_ui_settings.py`).

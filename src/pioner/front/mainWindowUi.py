@@ -63,6 +63,28 @@ class mainWindowUi(qt.QWidget):
         self.sysStatusLabel.setWordWrap(True)
         lout_0.addWidget(self.sysStatusLabel)
 
+        # Heater drive state (OFF / RUN / HOLD / FINAL VALUE / UNCONFIRMED),
+        # always visible so the operator can tell at a glance whether the
+        # heater is powered.
+        # Kept up to date by mainWindow._refresh_heater_indicator.
+        lout_heater = qt.QHBoxLayout()
+        lout_0.addLayout(lout_heater)
+        lout_heater.addWidget(qt.QLabel("Heater:"))
+        self.heaterStateLabel = qt.QLabel("---")
+        self.heaterStateLabel.setStyleSheet("font-weight: bold;")
+        lout_heater.addWidget(self.heaterStateLabel, 1)
+
+        # Always-visible heater stop, independent of the selected mode (the
+        # mode-specific Stop / Off live in panels that are hidden per mode):
+        # aborts any run, ends any hold and drives every AO channel to 0 V.
+        self.heaterOffButton = qt.QPushButton("HEATER OFF")
+        self.heaterOffButton.setToolTip(
+            "Abort any run or hold and drive every AO channel to 0 V "
+            "(available in every mode while connected).")
+        self.heaterOffButton.setStyleSheet("font-weight: bold; color: #D22525;")
+        self.heaterOffButton.setMinimumHeight(23)
+        lout_0.addWidget(self.heaterOffButton)
+
         # Read-only chip-presence diagnostic (P1-36): shows per-channel metrics +
         # each candidate strategy's verdict so the discriminator can be picked on
         # the bench. Drives no AO; never gates the lifecycle yet.
@@ -105,6 +127,12 @@ class mainWindowUi(qt.QWidget):
         lout_1.addLayout(lout_2)
         self.sysDataPathInput = qt.QLineEdit()
         self.sysDataPathInput.setMinimumWidth(150)
+        # Read-only: the folder is chosen with the browse button, so the field
+        # always shows where runs are actually saved (one new file per run).
+        self.sysDataPathInput.setReadOnly(True)
+        self.sysDataPathInput.setToolTip(
+            "Every run is saved here as a new, timestamped file (never "
+            "overwritten). Choose the folder with the button.")
         #self.sysDataPathInput.setFrame(False)
         lout_2.addWidget(self.sysDataPathInput)
         self.sysDataPathButton = qt.QToolButton()
@@ -459,8 +487,8 @@ class mainWindowUi(qt.QWidget):
         self.setDurationInput.setMaximumWidth(short_line_input_width)
         self.setDurationInput.setPlaceholderText("hold")
         self.setDurationInput.setToolTip(
-            "Duration in seconds for a timed iso program; leave empty for an "
-            "eternal hold until Off.")
+            "Duration in seconds (> 0) for a timed iso program; leave empty for "
+            "an eternal hold until Off. 0 or a negative value is rejected.")
         lout_4.addWidget(self.setDurationInput)
         lout_4.addWidget(qt.QLabel("s"))
         lout_4.addStretch()
@@ -709,8 +737,11 @@ class mainWindowUi(qt.QWidget):
         self.hardware_label.setFixedWidth(80)
         lout_0.addWidget(self.hardware_label)
         lout_0.addWidget(qt.QLabel("Status:"))
+        # Last-run summary (mainWindow._show_run_status): outcome + saved file
+        # name; the full path is in the tooltip and the text is selectable.
         self.status_label = qt.QLabel(' ---')
-        self.status_label.setFixedWidth(80)
+        self.status_label.setMinimumWidth(80)
+        self.status_label.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
         lout_0.addWidget(self.status_label)
         lout_0.addStretch()
         lout_0.addWidget(qt.QLabel("Progress:"))
@@ -731,13 +762,19 @@ class mainWindowUi(qt.QWidget):
         self.experimentTable.setItemDelegate(TableDelegate(self.experimentTable))
 
         float_validator_1000 = qt.QRegExpValidator(qt.QRegExp(r"^[0-9]{1,3}\.[0-9]{1,2}$"))
-        float_validator_100 = qt.QRegExpValidator(qt.QRegExp(r"^[0-9]{1,2}\.[0-9]{1,2}$"))
-        int_validator_5 = qt.QRegExpValidator(qt.QRegExp(r"^[0-9]{1,5}$"))
+        # Format-only, locale-independent validators for the Apply-gated
+        # inputs. The authoritative range checks run on Apply in the back-end
+        # (rate: even, Nyquist, 1 MS/s aggregate; modulation: Nyquist, safe
+        # voltage), so no physical bound is encoded here -- the old 5-digit /
+        # 2-digit patterns rejected valid values (rates >= 100 kHz, modulation
+        # >= 100 Hz).
+        unsigned_int_validator = qt.QRegExpValidator(qt.QRegExp(r"^[0-9]{1,7}$"))
+        unsigned_float_validator = qt.QRegExpValidator(qt.QRegExp(r"^[0-9]{0,6}(\.[0-9]{0,6})?$"))
 
-        self.scanSampleRateInput.setValidator(int_validator_5)
-        self.freqInput.setValidator(float_validator_100)
-        self.amplitudeInput.setValidator(float_validator_100)
-        self.offsetInput.setValidator(float_validator_100)
+        self.scanSampleRateInput.setValidator(unsigned_int_validator)
+        self.freqInput.setValidator(unsigned_float_validator)
+        self.amplitudeInput.setValidator(unsigned_float_validator)
+        self.offsetInput.setValidator(unsigned_float_validator)
         self.setInput.setValidator(float_validator_1000)
 
         ####### Set items disabled

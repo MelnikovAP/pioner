@@ -533,9 +533,35 @@ def test_zero_ao_drives_all_channels_to_zero(connected_daq, settings):
     shared = connected_daq.get_ao_device()._shared
     assert shared.iso_voltages.get(1) == 0.5  # sanity: drive applied
 
-    em.zero_ao()
+    assert em.zero_ao() is True
     for ch in range(settings.ao_params.low_channel, settings.ao_params.high_channel + 1):
         assert shared.iso_voltages.get(ch) == 0.0, f"AO ch{ch} not zeroed"
+
+
+def test_zero_ao_attempts_every_channel_and_reports_failure(connected_daq, settings, monkeypatch):
+    """Safety: a failure on one AO channel must not skip the heater behind it.
+
+    zero_ao used to wrap the whole channel loop in one try, so an error on ch0
+    aborted the loop before ch1 (the heater) was zeroed. Each channel is now
+    attempted independently and the failure is reported via the return value.
+    """
+    from pioner.back.experiment_manager import ExperimentManager
+
+    em = ExperimentManager(connected_daq, settings)
+    em.ao_set(1, 0.5)
+    shared = connected_daq.get_ao_device()._shared
+    real_ao_set = em.ao_set
+
+    def flaky_ao_set(channel, voltage):
+        if channel == 0:
+            raise RuntimeError("ch0 write failed")
+        real_ao_set(channel, voltage)
+
+    monkeypatch.setattr(em, "ao_set", flaky_ao_set)
+    assert em.zero_ao() is False                      # failure is reported
+    assert shared.iso_voltages.get(1) == 0.0          # heater still zeroed
+    for ch in range(1, settings.ao_params.high_channel + 1):
+        assert shared.iso_voltages.get(ch) == 0.0, f"AO ch{ch} skipped"
 
 
 def test_finite_scan_single_shot_full_buffer(connected_daq, settings):

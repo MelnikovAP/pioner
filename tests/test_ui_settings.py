@@ -121,3 +121,69 @@ class TestCoercion:
         }))
         ui = UISettings(str(cfg))
         assert ui.channel_indices == (0, 1, 4)
+
+
+class TestRunConfig:
+    """Front-end operational values moved out of hardcoded GUI constants."""
+
+    def test_run_stop_join_timeout_default_and_override(self, tmp_path: Path):
+        assert UISettings(DEFAULT_UI_SETTINGS_FILE_REL_PATH).run_stop_join_timeout_s == pytest.approx(3.0)
+        cfg = tmp_path / "run.json"
+        cfg.write_text(json.dumps({"Run": {"StopJoinTimeoutSeconds": 10}}))
+        assert UISettings(str(cfg)).run_stop_join_timeout_s == pytest.approx(10.0)
+
+    @pytest.mark.parametrize("bad", [0, -1.5, "abc", "inf", True])
+    def test_invalid_run_stop_join_timeout_falls_back(self, tmp_path: Path, bad):
+        cfg = tmp_path / "bad_run.json"
+        cfg.write_text(json.dumps({"Run": {"StopJoinTimeoutSeconds": bad}}))
+        assert (UISettings(str(cfg)).run_stop_join_timeout_s
+                == UISettings._DEFAULTS["run_stop_join_timeout_s"])
+
+    def test_data_file_naming_default_and_override(self, tmp_path: Path):
+        ui = UISettings(DEFAULT_UI_SETTINGS_FILE_REL_PATH)
+        assert ui.data_file_template == "pioner_{timestamp}_{mode}.h5"
+        assert ui.data_timestamp_format == "%Y-%m-%d_%H-%M-%S"
+        cfg = tmp_path / "data.json"
+        cfg.write_text(json.dumps({"Data": {"FileNameTemplate": "chipA_{mode}_{timestamp}.h5",
+                                            "TimestampFormat": "%Y%m%d-%H%M%S"}}))
+        ui = UISettings(str(cfg))
+        assert ui.data_file_template == "chipA_{mode}_{timestamp}.h5"
+        assert ui.data_timestamp_format == "%Y%m%d-%H%M%S"
+
+    @pytest.mark.parametrize("bad_template", [
+        "run_{mode}.h5",               # no {timestamp}: names would collide
+        "sub/run_{timestamp}.h5",      # path separator
+        "run_{timestamp}_{user}.h5",   # unknown field
+        "run_{timestamp}.csv",         # not .h5
+        "run_{}.h5",                   # positional field
+        42,                            # not a string
+    ])
+    def test_invalid_data_file_template_falls_back(self, tmp_path: Path, bad_template):
+        cfg = tmp_path / "bad_data.json"
+        cfg.write_text(json.dumps({"Data": {"FileNameTemplate": bad_template}}))
+        assert UISettings(str(cfg)).data_file_template == UISettings._DEFAULTS["data_file_template"]
+
+    def test_result_max_plot_points_default_and_override(self, tmp_path: Path):
+        assert UISettings(DEFAULT_UI_SETTINGS_FILE_REL_PATH).result_max_plot_points == 5000
+        cfg = tmp_path / "res.json"
+        cfg.write_text(json.dumps({"Results": {"MaxPlotPoints": 20000}}))
+        assert UISettings(str(cfg)).result_max_plot_points == 20000
+
+    @pytest.mark.parametrize("bad", [0, -5, 12.5, "abc", True])
+    def test_invalid_result_max_plot_points_falls_back(self, tmp_path: Path, bad):
+        cfg = tmp_path / "bad_res.json"
+        cfg.write_text(json.dumps({"Results": {"MaxPlotPoints": bad}}))
+        assert (UISettings(str(cfg)).result_max_plot_points
+                == UISettings._DEFAULTS["result_max_plot_points"])
+
+    @pytest.mark.parametrize("bad", [0, -1.0, "abc"])
+    def test_invalid_ring_depth_falls_back(self, tmp_path: Path, bad):
+        cfg = tmp_path / "bad_ring.json"
+        cfg.write_text(json.dumps({"Ring": {"MaxSeconds": bad}}))
+        assert UISettings(str(cfg)).ring_max_seconds == UISettings._DEFAULTS["ring_max_seconds"]
+
+    @pytest.mark.parametrize("bad_format", ["%Y/%m/%d", "", 7])
+    def test_invalid_timestamp_format_falls_back(self, tmp_path: Path, bad_format):
+        cfg = tmp_path / "bad_ts.json"
+        cfg.write_text(json.dumps({"Data": {"TimestampFormat": bad_format}}))
+        assert UISettings(str(cfg)).data_timestamp_format == UISettings._DEFAULTS["data_timestamp_format"]

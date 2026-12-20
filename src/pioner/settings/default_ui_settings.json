@@ -49,5 +49,15 @@
         "XShiftMaxSeconds": 4.0,
         "YSpanMinV": 0.001,
         "YSpanMaxV": 0.1
+    },
+    "Run": {
+        "StopJoinTimeoutSeconds": 3.0
+    },
+    "Data": {
+        "FileNameTemplate": "pioner_{timestamp}_{mode}.h5",
+        "TimestampFormat": "%Y-%m-%d_%H-%M-%S"
+    },
+    "Results": {
+        "MaxPlotPoints": 5000
     }
 }
