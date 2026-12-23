@@ -16,7 +16,7 @@ File references use the `path/to/file.py:line` format. Test command:
 
 ## Status
 
-- `pytest tests/`: **full suite passes** (mock backend, ~55 s; canonical count +
+- `pytest tests/`: **full suite passes** (mock backend, ~80 s; canonical count +
   per-test index in `docs/tests-info.md`).
 - `python -m pioner.back.debug` runs all three modes end-to-end clean.
 - Mock-DAQ pipeline verification: see `docs/mock-verification.md` — modulation
@@ -788,6 +788,187 @@ time rather than by row count. Then `_ring_loop` can adopt
 delays the worker, calls `mark_start`, and asserts the mark still lands after
 that granule.
 
+### P1-46. (front-end) GUI calibration handling loses or misapplies calibrations (audit F12-F16)
+
+**Priority: high** (wrong temperatures, silently). **Where:**
+`front/calibWindow.py`, `front/mainWindow.py` (`apply_calib`, `_after_connect`),
+`back/device_controller.py` (`load_calibration`),
+`src/pioner/settings/default_settings.json`.
+
+- **F12 -- "Save && Apply" in the calibration dialog saves nothing.** No file
+  is written, the edited coefficients are ignored (only the comment is read
+  back), a debug `print` is left in, and `calib_path` is pointed at the file
+  that was never written, so the next start shows an error
+  (`front/calibWindow.py:325-339`).
+- **F13 -- Apply silently overwrites `settings/calibration.json` and validates
+  only afterwards.** `apply_calib` (`front/mainWindow.py:742`) hands the file
+  to `load_calibration`, which rewrites `CALIBRATION_FILE_REL_PATH`
+  (`back/device_controller.py:425-432`) before anything is checked: an
+  R-corr-trimmed working copy is lost without a prompt, and the GUI cannot save
+  it elsewhere. A path that does not exist does nothing, with no message.
+- **F14 -- the calibration viewer shows wrong units and hides fields.** "Uhtr,
+  mV" is really V, "Ihtr, mA" is the V current proxy, and the R field labelled
+  in ohms is dimensionless V/V (see the calibration-dimensions rule in
+  CLAUDE.md); the Thtr formula omits `thtrcorr`, so the R-corr result is
+  invisible; gains, the idle floor and the broken/shorted thresholds are not
+  shown; the "000.000" labels never update; "Reset" refreshes neither the
+  fields nor the saved path (`front/calibWindow.py:92-159`, `:341`).
+- **F15 -- the default-calibration check compares path strings**
+  (`self.settings.calib_path == DEFAULT_CALIBRATION_FILE_REL_PATH`,
+  `front/mainWindow.py:498`). It fails when the same file is stored as a
+  relative path (launch from the repo root); the default then goes through
+  Apply and overwrites `calibration.json` (F13). Compare resolved paths.
+- **F16 -- every fresh install starts with an error pop-up.** The bundled
+  `default_settings.json:43` points `CalibrationPath` at
+  `./settings/default_calibration.json`, which is never created (the bundled
+  default lives in `src/pioner/settings/`).
+
+**Fix direction:** write a calibration only on an explicit, confirmed Save to a
+path the operator picks; validate before writing; never overwrite
+`calibration.json` implicitly; show real units and every coefficient the
+pipeline uses. **Verify:** GUI tests -- Save && Apply writes the edited
+coefficients to the chosen file and applies them; Apply of an invalid or
+missing file changes nothing and reports it; a relative default path is
+recognised as the default.
+
+### P1-47. (front-end) Settings dialog Load/Save broken; dead settings (audit F17, F19)
+
+**Where:** `front/mainWindow.py` (`save_settings_to_file` :1612,
+`load_settings_from_file` :1629), `front/configWindow.py`, `shared/settings.py`
+(`UISettings`).
+
+- **F17 -- Load/Save in the config dialog are broken.** Cancelling Load passes
+  an empty path, so all settings are reset to defaults and the file is called
+  "corrupted"; saving to a new file crashes with `FileNotFoundError` (the
+  target is opened for reading first, `front/mainWindow.py:1619`); a
+  successful Load disconnects the device without saying so (refused during a
+  run or hold since the F9 fix, but still silent when idle).
+- **F19 -- dead settings.** "Tango host" (`front/configWindow.py:55-61`,
+  `:113`) is parsed and saved but never used to connect
+  (`TangoDeviceController.connect` uses only `device_proxy`); a calibration
+  path typed into the field is used by Apply but never saved
+  (`settings.calib_path` changes only via Browse); the UI keys
+  `Plot.ChannelIndices`, `Demod.WindowPeriods` and the `DemoAO` block are
+  parsed by `UISettings` but read nowhere else. (The data-path field is
+  read-only and `Ring.MaxSeconds` is used since the F1-F11 fixes.)
+
+**Fix direction:** Cancel is a no-op; Save builds the file from the settings
+(no read of a missing target); confirm before a Load disconnects; wire or
+remove each dead field / key. **Verify:** GUI tests for Cancel-Load (settings
+unchanged), Save to a new file, and the Load-while-connected prompt.
+
+### P1-48. (front-end) Launch / backend selection misleads (audit F25, I7)
+
+**Priority: high (safety).** **Where:** `src/pioner/runUI.py:29-61`,
+`front/mainWindow.py` (`set_connection`), `back/device_controller.py`
+(`TangoDeviceController`).
+
+- **F25:** plain `python -m pioner.runUI` tries the Tango path whenever
+  `tango` imports (it does in the dev venv), although that path is documented
+  as unverified -> an error pop-up, then a mock fallback. The "run without
+  hardware" checkbox and `--mock` select `LocalDeviceController`, which binds
+  a **real USB-2637 if one is attached** -- an operator who expects a mock can
+  drive a chip. A Tango failure silently falls back to local, and the exit
+  code of `app.exec()` is dropped (`runUI.py:61`).
+- **I7 (investigate) -- Tango path:** `set_timeout_millis(10000000)`
+  (`back/device_controller.py:1072`) lets a network stall freeze the GUI
+  thread for ~2.8 h; the base `start_iso_hold` fallback runs a blocking
+  `run()` on the GUI thread, so an endless hold over Tango cannot be stopped
+  from the GUI; Tango `heater_off()` can only stop the device-side run (the
+  GUI shows `UNCONFIRMED`). Hide the Tango option until P1-6 repairs it?
+
+**Fix direction:** default to the local backend; make "mock" mean mock (force
+`mock_uldaq` when asked, or label the option honestly); never fall back
+silently; `sys.exit(app.exec())`.
+
+### P1-49. (front-end) Live view and Values readouts mislead (audit F21-F24, F26, I8, I9, I13)
+
+**Where:** `front/mainWindow.py` (`_live_tick` :283, `_update_live_values`
+:320), `front/mainWindowUi.py` (scope :514-515, Values panel :537-697),
+`front/scope_controls.py`, `src/pioner/settings/default_ui_settings.json`.
+
+- **F21 (rest):** the live ring now follows `Ring.MaxSeconds` (4 s), matching
+  `Sliders.XShiftMaxSeconds`, but `Sliders.XWindowMaxSeconds` is 10 s: a window
+  longer than the ring silently shows only 4 s. Cap the window at the ring
+  depth (or validate the pair in `UISettings`).
+- **F22:** the heater channels never fit on the scope -- the Y span tops out
+  at `Sliders.YSpanMaxV` 0.1 V around a fixed ~5 mV midpoint
+  (`default_ui_settings.json:50-51`); the scope axes have empty labels
+  (`front/mainWindowUi.py:514-515`).
+- **F23:** the Values numbers come from the scope's (shifted) view window, so
+  moving X-shift makes the "live" values stale; each value is a single raw
+  last sample, so it jumps with the modulation.
+- **F24:** "T htr dyn" (`front/mainWindowUi.py:612`) shows `temp-hr` (the
+  thermopile temperature from the Umod channel), not a heater temperature;
+  T htr is blanked during fast/slow runs (`_heater_driven` is set only by iso,
+  `front/mainWindow.py:1538`, `:1558`); in raw-points mode with "Time (s)" the
+  program plot shows ms values on a seconds axis (`_build_tables_from_raw`,
+  `front/mainWindow.py:1130-1133`).
+- **F26:** 8 of the 14 Values readouts never update (R htr abs/dyn, I htr,
+  Amplitude, Offset, Power, Phase, T-error); the two "reset" buttons and the
+  Phase "> 0 <" do nothing, and the T-error "> 0 <" runs `print_debug`. Wire
+  them or hide them (see P1-43 developer mode, P2-27 phase zeroing).
+- **I8 (decide):** the scope labels AI ch0 "Uref"
+  (`default_ui_settings.json:10`), but in result files `Uref` is the commanded
+  voltage. Rename the scope label (the result column `Uref` itself stays, per
+  the conventions).
+- **I9 (decide):** "U mod htr" shows raw ADC millivolts (`* 1000`,
+  `front/mainWindow.py:351-352`), not divided by the ~121 front-end gain, and
+  with no unit. Decide what operators should see.
+- **I13 (check on the target laptop):** calibration + FFT run on the GUI
+  thread every `Plot.RefreshIntervalMs` (250 ms), and arming fast raises the
+  live stream to 20 kHz -- check responsiveness.
+
+### P1-50. (front-end) Processing / result widgets lose data or crash (audit F31, F32)
+
+**Priority: high for F31** (it rewrites raw files). **Where:**
+`front/procFastHeatWidget.py:394-408`, `front/resultsDataWidget.py:210-260`.
+
+- **F31 -- "Process fast heating":** averaging favours later files (three
+  files give A/4 + B/4 + C/2); "Average" averages all files although it is
+  enabled by the selection; **"Save to source file" is on by default, so raw
+  files get rewritten in place**; it crashes if Calculate is pressed before
+  Display rate, or the iso spinboxes are touched before a region is set; the
+  "empty power" curves plot the experiment power; its QThreads read widgets
+  outside the GUI thread. P2-31 says not to ship this math as-is -> hide the
+  "+" tab entry until P2-31 lands.
+- **F32 -- baseline tools in `resultsDataWidget`:** crash on an empty plot and
+  after "Please select a curve"; a cursor at index 0 silently aborts; the tools
+  also appear on the live Signals and Program plots, where they make no sense.
+
+### P1-51. (front-end) Open questions from the GUI audit (I1-I4, I6, I11)
+
+Investigate / decide first; each becomes a fix only once answered.
+
+- **I1 (safety) -- the tracked working calibration allows 9 V.**
+  `settings/calibration.json:44` has "Heater safe voltage" 9.0, while the
+  bundled default was lowered to 8.0
+  (`src/pioner/settings/default_calibration.json:44`). Is 9 V right for this
+  chip? Also decide whether `settings/*.json` and `data/*.h5` should be
+  tracked at all.
+- **I2 -- iso drives fewer outputs than fast/slow.** Fast/slow programs carry
+  ch0 at 0.1 V and a ch2 2.5 V gate that drops 1 ms before the end
+  (`_arm_with_tables`, `front/mainWindow.py:1202-1236`); iso drives only ch1.
+  Does iso need the ch0 bias? Are 0.1 V / 2.5 V / 1 ms right? (Kept in code,
+  not in the operator config, until there are documented safe bounds.)
+- **I3 -- raw-points programs get a hidden (0 ms, 0) first point**
+  (`np.insert`, `front/mainWindow.py:1129`). It can turn the first row into a
+  steep ramp and trip the rate limits with a confusing message. Intended?
+- **I4 -- Disconnect / window close wait for an aborted run on the GUI
+  thread** (`Run.StopJoinTimeoutSeconds`, default 3 s;
+  `front/mainWindow.py:553`) and then tear the backend down, while a long slow
+  run may still be finalizing its file. Measure finalization time on real
+  data; consider a non-blocking wait.
+- **I6 -- a failed Arm leaves the back-end half-updated.**
+  `LocalDeviceController.arm` stores the new `_mode_name`
+  (`back/device_controller.py:579`) and may switch the sample rate before the
+  mode is built; if the build fails, the previous mode object stays armed under
+  the new name. The GUI refuses Start without a successful Arm, but scripts are
+  exposed. Commit name, mode and rate together only on success.
+- **I11 -- screen fit:** minimum window height 800 px
+  (`front/mainWindowUi.py:12`) and many fixed sizes; check on the actual lab
+  screens.
+
 ---
 
 ## P2 — code quality / DX
@@ -1056,6 +1237,12 @@ auto-correction are marked "under development" ([procFastHeatWidget.py:567]).
 Re-derive the physics (no tests in IR). Overlaps the generic-analysis part of
 P2-20.
 
+**GUI audit findings (I10)** on the current `front/procFastHeatWidget.py`:
+its power uses the commanded voltage and the dimensionless proxy R, so it is
+not in watts; the Rg/Rh ratio field is unused; the R(T) label shows the
+inverse of the relation the code uses; the region-to-spinbox sync probably
+never fires (not verified). Its data-loss / crash bugs are P1-50.
+
 ### P2-32. `post_hold` block in the experiment profile -- from IR-branch
 
 **Priority: low.** **Where:** `back/modes.py` profile builder.
@@ -1128,6 +1315,53 @@ raise` so a failed `connect()` leaves the controller cleanly disconnected.
 **Verify:** a test that makes `on_connect` raise and asserts
 `is_connected()` is False afterwards.
 
+### P2-37. (front-end) Dead or half-finished GUI elements (audit F27-F30, F33)
+
+- **F27 (rest):** the status bar's "Status:" now shows the last run, but
+  "Hardware:" (`hardware_label`, `front/mainWindowUi.py:737`) is never set (it
+  could show the backend description); the progress bar never moves (P2-22).
+- **F28:** the ramp panel's "Load" button (`loadTxtButton`,
+  `front/mainWindowUi.py:443`) has no handler.
+- **F29:** the "+" tab half works: 2 of its 4 choices create empty tabs, and
+  Cancel leaves the blank "+" page showing (`add_tab_to_mainTabWidget`,
+  `front/mainWindowUi.py:798-825`).
+- **F30:** "Advanced process control" (`front/SetProg_widget.py:476-513`) does
+  not work -- ARM only prints, durations are never read (any Ramp divides by
+  zero), double-click handlers pile up and pass the column number as the row,
+  switching degC/V relabels values without converting them. The segment editor
+  replaces it: remove it.
+- **F33:** the window title says "Nanocontol" (typo and old name,
+  `front/mainWindowUi.py:11`); the logo path `./res/logo.png` (`:270`) does not
+  exist and no image is packaged (`pyproject.toml` package-data is `*.json`
+  only); the Help dialog is a placeholder whose e-mail link is not clickable
+  (`front/configWindow.py:24`, `:34`); `front/virtualDevice.py` and
+  `_iso_timer` / `_cancel_iso_timer` (`front/mainWindow.py:142`, `:1604`) are
+  dead code.
+
+### P2-38. (front-end) GUI usability details (audit F34-F36)
+
+- **F34 (rest):** pop-ups are created without a parent window
+  (`front/messageWindows.py`; every `ErrorWindow(...)` / `MessageWindow(...)`
+  call in `front/mainWindow.py`), so they can open away from the main window.
+  (The "Sorry..." title and default-Cancel confirmations are fixed.)
+- **F35:** after a mode change Arm / Set grey out until the rate is confirmed
+  (`front/mainWindow.py:960-964`), with no hint that Apply is needed.
+- **F36:** the program tables are hard to use: the raw table has 100 rows
+  (`front/mainWindowUi.py:364`), no scrollbars and no keyboard focus; the
+  segment table (20 rows, `:412`) shows about 9; the raw cell editor
+  (`TableDelegate`, `:753`) cannot go below 0 and allows only 2 decimals.
+
+### P2-39. (front-end) Front-end code hygiene and Qt-binding portability (audit F37, I12)
+
+- **F37:** star imports in 7 front modules; ~18 PyQt5-only calls (`QRegExp`,
+  `pyqtSignal`, `exec_`, direct `PyQt5` imports) although silx abstracts the
+  binding; `from silx.io import open` shadows the built-in `open`
+  (`front/procFastHeatWidget.py:7`); a duplicated `setItemDelegate` line
+  (`front/mainWindowUi.py:761-762`); 5 stray `print(` calls.
+- **I12:** the stack is PyQt5 5.15.11 + silx 3.0.0, and Qt 5.15 is (as far as
+  we know -- not re-checked) past standard support. Moving to Qt6 needs the
+  PyQt5-only calls above replaced first.
+
 ---
 
 ## P3 — documentation / observability
@@ -1192,6 +1426,12 @@ topology, B1-B4 calibration procedure, C1 calcaf_lockin canon, D1
 apply_fh_cal canon, G1 singleton intent). File follow-up todos for
 newly-revealed issues. Mark the Q&A doc as fully processed when done.
 
+### P3-10. README: `calibration.json` is not "filled in via the GUI" (audit F39, rest)
+
+`README.md:401` says the chip-specific `calibration.json` is "filled in via the
+GUI", but the GUI cannot save a calibration today (P1-46, F12). Fix the wording
+now or when P1-46 lands. (The `mainWindow` docstring part of F39 is fixed.)
+
 ---
 
 ## Suggested execution order
@@ -1208,6 +1448,10 @@ newly-revealed issues. Mark the Q&A doc as fully processed when done.
    - **P1-36 (high, safety)** — chip-presence detection to gate arm/start/stop
      (needs bench confirmation of the probe threshold first); land alongside
      the workflow gating.
+   - **P1-46 / P1-48 / P1-50 (front-end audit, high)** -- calibration
+     handling, an honest mock/hardware launch, and the processing widget that
+     rewrites raw files; answer **I1** (9 V working safe voltage, P1-51)
+     before bring-up.
 4. **P0-5** — no external trigger on the rig; if AO/AI skew matters, do the
    per-host software offset-trim (not the `EXTTRIGGER` loopback). Related:
    P1-37 fast-jitter mitigation.
@@ -1221,7 +1465,7 @@ newly-revealed issues. Mark the Q&A doc as fully processed when done.
 
 ## Notes
 
-- Run `PYTHONPATH=src .venv/bin/pytest -q` (≤10 s) on every change.
+- Run `PYTHONPATH=src .venv/bin/pytest -q` (~80 s) on every change.
 - Front-end work is now in scope (the GUI single-window rewrite has landed);
   front items are tagged **(front-end)** below.
 - **Do not change hardcoded names/values** (`Uref`) without an explicit user
